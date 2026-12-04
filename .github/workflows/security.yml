@@ -80,10 +80,11 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.25'
+          # gosec v2.30.0 requires Go 1.26 to build.
+          go-version: '1.26'
           cache: false
       - name: Install gosec
-        run: go install github.com/securego/gosec/v2/cmd/gosec@latest
+        run: go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
       - name: Run gosec → SARIF
         # `-no-fail` so the SARIF artifact + Security tab upload
         # always run; gating is via `severity` of findings reviewed
@@ -170,10 +171,11 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.25'
+          # cyclonedx-gomod v1.12.0 requires Go 1.26 to build.
+          go-version: '1.26'
           cache: false
       - name: Install cyclonedx-gomod
-        run: go install github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@latest
+        run: go install github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.12.0
       - name: Generate CycloneDX SBOM (server)
         run: cyclonedx-gomod mod -licenses -json -output server-sbom.cdx.json
       - name: Upload SBOM artifact
