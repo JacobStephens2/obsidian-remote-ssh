@@ -1,10 +1,10 @@
-import type { SftpDataAdapter } from '../adapter/SftpDataAdapter';
+import { toObsidianStat, type SftpDataAdapter } from '../adapter/SftpDataAdapter';
 import type { LocalOpRegistry } from '../adapter/LocalOpRegistry';
 import type { RemoteFsClient } from '../adapter/RemoteFsClient';
 import type { PathMapper } from '../path/PathMapper';
 import type { RpcClient } from '../transport/RpcClient';
 import type { FsChangedParams } from '../proto/types';
-import { interpretWatchEvent } from '../path/WatchEventFilter';
+import { interpretWatchEvent, type WatchEventAction } from '../path/WatchEventFilter';
 import type { VaultModelBuilder } from './VaultModelBuilder';
 import { logger } from '../util/logger';
 import { perfTracer } from '../util/PerfTracer';
@@ -12,12 +12,17 @@ import { errorMessage } from '../util/errorMessage';
 
 type WatchRpc = Pick<RpcClient, 'call' | 'onNotification' | 'onClose'>;
 
+interface WatchFrame {
+  params: FsChangedParams;
+  action: WatchEventAction;
+}
+
 interface WatchBinding {
   rpc: WatchRpc;
   client: Pick<RemoteFsClient, 'stat'>;
   ready: Promise<void>;
   subscriptionId: string | null;
-  pendingFrames: FsChangedParams[];
+  pendingFrames: WatchFrame[];
   disposeNotification?: () => void;
   disposeClose?: () => void;
 }
@@ -87,7 +92,7 @@ export class FsChangeListener {
     logger.info(`fs.watch subscribed: ${subscriptionId}`);
     const pendingFrames = binding.pendingFrames;
     binding.pendingFrames = [];
-    for (const params of pendingFrames) this.applyNotification(binding, params);
+    for (const frame of pendingFrames) this.applyNotification(binding, frame);
   }
 
   private async release(binding: WatchBinding, subscriptionId: string): Promise<void> {
@@ -106,17 +111,21 @@ export class FsChangeListener {
       event: params.event,
       subscriptionId: params.subscriptionId,
     });
+    if (binding.subscriptionId !== null && params.subscriptionId !== binding.subscriptionId) return;
+    const action = interpretWatchEvent(params.path, this.pathMapper);
+    // Check writer echoes at receipt so waiting for an acknowledgement cannot
+    // outlast the registry entry that would have suppressed the frame.
+    if (!action || this.localOps.isSelfOriginated(action.vaultPath)) return;
+    const frame = { params, action };
     if (binding.subscriptionId === null) {
-      binding.pendingFrames.push(params);
+      binding.pendingFrames.push(frame);
       return;
     }
-    this.applyNotification(binding, params);
+    this.applyNotification(binding, frame);
   }
 
-  private applyNotification(binding: WatchBinding, params: FsChangedParams): void {
+  private applyNotification(binding: WatchBinding, { params, action }: WatchFrame): void {
     if (this.binding !== binding || params.subscriptionId !== binding.subscriptionId) return;
-    const action = interpretWatchEvent(params.path, this.pathMapper);
-    if (!action || this.localOps.isSelfOriginated(action.vaultPath)) return;
 
     this.dataAdapter.invalidateRemotePath(action.remotePath);
     let newVaultPath: string | undefined;
@@ -145,15 +154,15 @@ export class FsChangeListener {
           // ordinary adapter is still gated. Check identity again before publishing.
           const stat = await binding.client.stat(this.dataAdapter.toRemote(path)).catch(() => null);
           if (this.binding !== binding) return;
-          const metadata = stat ? { ctime: stat.mtime, mtime: stat.mtime, size: stat.size } : undefined;
-          if (event === 'modified') {
+          if (!stat) {
             // A concurrent delete can make stat fail. Still notify live subscribers.
-            this.builder.modifyOne(path, metadata);
-          } else if (stat && metadata) {
-            this.builder.insertOne({ path, isDirectory: stat.isDirectory, ...metadata }, { ensureParents: true });
-          } else {
-            logger.warn(`applyChange(created): stat failed for ${path}`);
+            if (event === 'modified') this.builder.modifyOne(path);
+            else logger.warn(`applyChange(created): stat failed for ${path}`);
+            return;
           }
+          const { type, ...metadata } = toObsidianStat(stat);
+          if (event === 'modified') this.builder.modifyOne(path, metadata);
+          else this.builder.insertOne({ path, isDirectory: type === 'folder', ...metadata }, { ensureParents: true });
           return;
         }
         case 'deleted':

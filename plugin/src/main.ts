@@ -106,7 +106,6 @@ export default class RemoteSshPlugin extends Plugin {
   private transferTracker: TransferTracker = new TransferTracker();
   /** Status-bar indicator wired to the transferTracker. */
   private largeTransferBar: LargeTransferBar | null = null;
-  /** Owns the daemon fs.watch subscription + notification dispatch. */
   /**
    * #342 push half: watches the shadow vault's local config dir and
    * backs up per-device Obsidian settings. Lives only for the
@@ -437,17 +436,23 @@ export default class RemoteSshPlugin extends Plugin {
     const profile = this.conn.activeProfile;
     const basePath = this.conn.activeRemoteBasePath;
     if (!profile || !basePath) throw new Error('No active profile');
-    if (this.conn.daemonDeployer && this.conn.isAlive()) {
-      try { await this.conn.daemonDeployer.stop(); } catch { /* best effort */ }
+    if (this.reconnectRun) throw new Error('Automatic reconnect is in progress');
+    const run = {};
+    this.adapterMgr.pauseForReconnect(run);
+    try {
+      if (this.conn.daemonDeployer && this.conn.isAlive()) {
+        try { await this.conn.daemonDeployer.stop(); } catch { /* best effort */ }
+      }
+      if (this.conn.rpcConnection) {
+        try { this.conn.rpcConnection.close(); } catch { /* already dead */ }
+        this.conn.rpcConnection = null;
+      }
+      this.conn.daemonDeployer = null;
+      await this.conn.startRpcSession(profile, basePath);
+      await this.adapterMgr.handoffReconnect(run, this.conn.getAdapterTransport());
+    } finally {
+      this.adapterMgr.finishReconnect(run);
     }
-    if (this.conn.rpcConnection) {
-      try { this.conn.rpcConnection.close(); } catch { /* already dead */ }
-      this.conn.rpcConnection = null;
-    }
-    this.conn.daemonDeployer = null;
-    await this.conn.startRpcSession(profile, basePath);
-    // Rebind adapter to the fresh RPC client
-    this.adapterMgr.dataAdapter?.swapClient(this.conn.buildFsClient());
   }
 
   async saveSettings() {
@@ -544,6 +549,7 @@ export default class RemoteSshPlugin extends Plugin {
       void this.disconnect().catch(() => { /* already errored */ });
       return;
     }
+    if (this.reconnectRun) return;
 
     const userLabel = ConnectionManager.formatUserLabel(this.settings);
     new Notice(
@@ -807,7 +813,7 @@ export default class RemoteSshPlugin extends Plugin {
         `Remote SSH: Reconnecting (attempt ${s.attempt}/${s.totalAttempts})…`,
       );
     } else if (s.kind === 'recovered') {
-      da?.setReconnecting(false);
+      if (this.reconnectRun) this.adapterMgr.finishReconnect(this.reconnectRun);
       this.setState(SyncState.CONNECTED);
       if (da) this.resumePopulation(da);
       new Notice('Remote SSH: reconnected');

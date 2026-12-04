@@ -42,6 +42,11 @@ function promptConflict<T>(modal: { prompt(): Promise<T>; close(): void }, signa
   return decision.finally(() => signal.removeEventListener('abort', dismiss));
 }
 
+interface AdapterPatch {
+  active: boolean;
+  installation?: Promise<boolean>;
+}
+
 /**
  * The set of FileSystemAdapter methods that get monkey-patched onto
  * `app.vault.adapter` when the plugin is connected. Kept here so
@@ -95,8 +100,8 @@ export class AdapterManager {
   private localWriteWatcher: LocalWriteWatcher | null = null;
   private fsModulePatcher: FsModulePatcher | null = null;
   private fsChangeListener: FsChangeListener | null = null;
-  private lifetime: { active: boolean } | null = null;
-  private reconnectRun: object | null = null;
+  private lifetime: AdapterPatch | null = null;
+  private reconnect: { run: object; transport: AdapterTransport | null } | null = null;
 
   constructor(
     private readonly app: App,
@@ -116,17 +121,29 @@ export class AdapterManager {
   }
 
   pauseForReconnect(run: object): void {
-    this.reconnectRun = run;
+    this.reconnect = { run, transport: null };
     this.fsChangeListener?.unbind();
     this._dataAdapter?.setReconnecting(true);
   }
 
   async handoffReconnect(run: object, transport: AdapterTransport): Promise<void> {
-    if (this.reconnectRun !== run) return;
-    this.reconnectRun = null;
-    // A patch still opening resources reads the new transport when it installs.
-    this._dataAdapter?.swapClient(transport.client, transport.remoteBasePath);
-    await this.bindWatch(transport);
+    const reconnect = this.reconnect;
+    if (reconnect?.run !== run) return;
+    reconnect.transport = transport;
+    if (this._dataAdapter) {
+      this._dataAdapter.swapClient(transport.client, transport.remoteBasePath);
+    } else if (transport.rpcConnection) {
+      // A patch opening resources installs on this transport. Wait for it
+      // so recovery also waits for its best-effort watch acquisition.
+      await this.lifetime?.installation?.catch(() => false);
+    }
+    if (this.reconnect === reconnect) await this.bindWatch(transport);
+  }
+
+  finishReconnect(run: object): void {
+    if (this.reconnect?.run !== run) return;
+    this.reconnect = null;
+    this._dataAdapter?.setReconnecting(false);
   }
 
   private async bindWatch({ rpcConnection, client }: AdapterTransport): Promise<void> {
@@ -143,10 +160,11 @@ export class AdapterManager {
    */
   async patch(): Promise<boolean> {
     if (this.lifetime) return this.isPatched();
-    const lifetime = { active: true };
+    const lifetime: AdapterPatch = { active: true };
     this.lifetime = lifetime;
     try {
-      const installed = await this.install(lifetime);
+      lifetime.installation = this.install(lifetime);
+      const installed = await lifetime.installation;
       if (!installed && this.lifetime === lifetime) this.restore();
       return installed;
     } catch (e) {
@@ -266,7 +284,8 @@ export class AdapterManager {
     // A reconnect can finish while the bridge or queue opens. Capture its
     // client and path together at install time. The daemon owns its vault root,
     // while SFTP needs the profile's root prefixed onto vault-relative paths.
-    const transport = this.conn.getAdapterTransport();
+    const reconnect = this.reconnect;
+    const transport = reconnect?.transport ?? this.conn.getAdapterTransport();
     const { client: fsClient, remoteBasePath, rpcConnection } = transport;
     const transportLabel = rpcConnection ? 'RPC' : 'SFTP';
     const conflictResolver = new ConflictResolver(
@@ -291,7 +310,7 @@ export class AdapterManager {
       this.transferTracker,
       physical,
     );
-    if (this.reconnectRun) this._dataAdapter.setReconnecting(true);
+    if (reconnect) this._dataAdapter.setReconnecting(true);
     this.patcher = new AdapterPatcher(targetAdapter, this._dataAdapter);
     try {
       this.patcher.patch(PATCHED_METHODS);
@@ -341,7 +360,7 @@ export class AdapterManager {
         shadowBasePath, configDir, settings, ignoreDirs, physical, lifetime);
     }
 
-    if (!this.reconnectRun) void this.bindWatch(transport);
+    if (!reconnect || reconnect.transport) void this.bindWatch(transport);
 
     return true;
   }
@@ -435,7 +454,7 @@ export class AdapterManager {
   restore(): void {
     if (this.lifetime) this.lifetime.active = false;
     this.lifetime = null;
-    this.reconnectRun = null;
+    this.reconnect = null;
     const clean = (label: string, action: () => void): void => {
       try { action(); } catch (e) { logger.error(`${label}: ${errorMessage(e)}`); }
     };

@@ -242,7 +242,7 @@ export class ConnectionManager {
         // a permanent daemon-unavailable condition (unsupported arch /
         // declined / download failed) must NOT be retried by
         // ReconnectManager. Continue with rpcConnection still null so
-        // buildFsClient() yields an SFTP client. Any other error propagates
+        // the handoff uses an SFTP client. Any other error propagates
         // to the reconnect retry loop as before.
         if (e instanceof DaemonUnavailableError) {
           logger.warn(`reconnectAttempt: daemon unavailable, continuing on SFTP: ${e.message}`);
@@ -263,17 +263,10 @@ export class ConnectionManager {
 
   // ─── helpers ──────────────────────────────────────────────────────
 
-  /** Build an appropriate RemoteFsClient for the current transport. */
-  buildFsClient(): RemoteFsClient {
-    return this.rpcConnection
-      ? new RpcRemoteFsClient(this.rpcConnection.rpc)
-      : new SftpRemoteFsClient(this.client);
-  }
-
   getAdapterTransport(): AdapterTransport {
     const { rpcConnection, activeRemoteBasePath, activeProfile } = this;
     return {
-      client: this.buildFsClient(),
+      client: rpcConnection ? new RpcRemoteFsClient(rpcConnection.rpc) : new SftpRemoteFsClient(this.client),
       remoteBasePath: rpcConnection ? '' : activeRemoteBasePath ?? normalizeRemotePath(activeProfile?.remotePath ?? ''),
       rpcConnection,
     };

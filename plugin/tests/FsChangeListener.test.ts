@@ -1,9 +1,15 @@
+import { once } from 'node:events';
+import { Duplex } from 'node:stream';
+import { setImmediate } from 'node:timers';
 import { describe, expect, it, vi } from 'vitest';
 import { LocalOpRegistry } from '../src/adapter/LocalOpRegistry';
+import { RpcRemoteFsClient } from '../src/adapter/RpcRemoteFsClient';
 import { SftpDataAdapter } from '../src/adapter/SftpDataAdapter';
 import { DirCache } from '../src/cache/DirCache';
 import { ReadCache } from '../src/cache/ReadCache';
 import { PathMapper } from '../src/path/PathMapper';
+import { FramedDuplex } from '../src/transport/framing';
+import { RpcClient } from '../src/transport/RpcClient';
 import type { RemoteStat } from '../src/types';
 import { FsChangeListener } from '../src/vault/FsChangeListener';
 import { deferred } from './helpers/deferred';
@@ -24,6 +30,49 @@ function harness() {
 }
 
 describe('FsChangeListener lifecycle', () => {
+  it('retires the watch on explicit RPC close before a pending stat can publish', async () => {
+    const writes: Buffer[] = [];
+    const stream = new Duplex({
+      read() {},
+      write(chunk: Buffer, _encoding, done) {
+        writes.push(chunk);
+        done();
+      },
+    });
+    const send = (message: object) => {
+      const body = Buffer.from(JSON.stringify({ jsonrpc: '2.0', ...message }));
+      stream.push(Buffer.concat([
+        Buffer.from(`Content-Length: ${body.length}\r\n\r\n`),
+        body,
+      ]));
+    };
+    const rpc = new RpcClient(new FramedDuplex(stream));
+    const vault = new HarnessVault();
+    const listener = new FsChangeListener(
+      { invalidateRemotePath: vi.fn(), toRemote: (path) => path },
+      new PathMapper('mine', '.custom'),
+      new LocalOpRegistry(),
+      makeWriterReflector(vault),
+    );
+    const ready = listener.bind(rpc, new RpcRemoteFsClient(rpc));
+    await vi.waitFor(() => expect(Buffer.concat(writes).toString()).toContain('"method":"fs.watch"'));
+    send({ id: 1, result: { subscriptionId: 'sub-1' } });
+    await ready;
+
+    send({
+      method: 'fs.changed',
+      params: { subscriptionId: 'sub-1', path: 'retired.md', event: 'created' },
+    });
+    await vi.waitFor(() => expect(Buffer.concat(writes).toString()).toContain('"method":"fs.stat"'));
+    const peerEnded = once(stream, 'end');
+    rpc.close();
+    send({ id: 2, result: { type: 'file', mtime: 1000, size: 4, mode: 0o644 } });
+    stream.push(null);
+    await peerEnded;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(vault.fileMap['retired.md']).toBeUndefined();
+  });
+
   it('shares one watch request while acquisition is pending', async () => {
     const { listener, client } = harness();
     const rpc = makeWatchRpc();
@@ -143,6 +192,37 @@ describe('FsChangeListener lifecycle', () => {
 });
 
 describe('FsChangeListener reflection', () => {
+  it('preserves writer echo filtering when watch acknowledgement is delayed', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000);
+    try {
+      const { listener, client, files, registry, trigger } = harness();
+      const initial = makeWatchRpc('initial');
+      await listener.bind(initial.connection.rpc, client);
+      initial.notify({ subscriptionId: 'initial', event: 'created', path: 'note.md' });
+      await vi.waitFor(() => expect(files['note.md']).toBeDefined());
+      listener.unbind();
+      client.stat.mockClear();
+      trigger.mockClear();
+      registry.record(['note.md']);
+      const rpc = makeWatchRpc('replacement');
+      const watch = deferred<{ subscriptionId: string }>();
+      rpc.call.mockImplementationOnce(() => {
+        rpc.notify({ subscriptionId: 'replacement', event: 'modified', path: 'note.md' });
+        return watch.promise;
+      });
+      const ready = listener.bind(rpc.connection.rpc, client);
+      await Promise.resolve();
+      expect(rpc.call).toHaveBeenCalledExactlyOnceWith('fs.watch', { path: '', recursive: true });
+      clock.mockReturnValue(6_001);
+      watch.resolve({ subscriptionId: 'replacement' });
+      await ready;
+      expect(client.stat).not.toHaveBeenCalled();
+      expect(trigger).not.toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('reflects create, modify, rename and delete with metadata and cache invalidation', async () => {
     const { listener, client, files, trigger, cache, dirs } = harness();
     const rpc = makeWatchRpc();
