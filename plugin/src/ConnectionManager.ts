@@ -36,14 +36,11 @@ export interface ConnectionDeps {
  */
 export class DaemonUnavailableError extends Error {}
 
-/**
- * Hooks the reconnect attempt calls after re-establishing the transport
- * so the plugin can rebind the adapter and fs-change listener.
- */
-export interface ReconnectAdapterHooks {
-  swapClient(newClient: RemoteFsClient): void;
-  prepareListenerForReconnect(): void;
-  resumeListenerAfterReconnect(rpcConn: RpcConnectionHandle): Promise<void>;
+/** The filesystem client, path base and notification channel of one transport. */
+export interface AdapterTransport {
+  client: RemoteFsClient;
+  remoteBasePath: string;
+  rpcConnection: RpcConnectionHandle | null;
 }
 
 /**
@@ -198,9 +195,8 @@ export class ConnectionManager {
    */
   async startReconnect(opts: {
     maxRetries: number;
-    setAdapterReconnecting: (on: boolean) => void;
     onState: (s: ReconnectState) => void;
-    hooks: ReconnectAdapterHooks;
+    handoff: (transport: AdapterTransport) => Promise<void>;
   }): Promise<void> {
     if (this.reconnectManager?.isActive()) return;
     if (!this.activeProfile) {
@@ -211,9 +207,8 @@ export class ConnectionManager {
       logger.info('startReconnect: auto-reconnect disabled (reconnectMaxRetries <= 0)');
       return;
     }
-    opts.setAdapterReconnecting(true);
     const manager = new ReconnectManager({
-      attempt: () => this.reconnectAttempt(opts.hooks),
+      attempt: () => this.reconnectAttempt(opts.handoff),
       onState: opts.onState,
       backoff: { ...DEFAULT_BACKOFF, maxRetries: opts.maxRetries },
     });
@@ -225,7 +220,7 @@ export class ConnectionManager {
    * One reconnect pass: re-establish SSH, redeploy RPC if needed,
    * rebind the adapter client, and re-subscribe the fs listener.
    */
-  private async reconnectAttempt(hooks: ReconnectAdapterHooks): Promise<void> {
+  private async reconnectAttempt(handoff: (transport: AdapterTransport) => Promise<void>): Promise<void> {
     const profile = this.activeProfile;
     if (!profile) throw new Error('no active profile');
 
@@ -257,12 +252,7 @@ export class ConnectionManager {
       }
     }
 
-    hooks.swapClient(this.buildFsClient());
-
-    hooks.prepareListenerForReconnect();
-    if (this.rpcConnection) {
-      await hooks.resumeListenerAfterReconnect(this.rpcConnection);
-    }
+    await handoff(this.getAdapterTransport());
   }
 
   cancelReconnect(): void {
@@ -278,6 +268,15 @@ export class ConnectionManager {
     return this.rpcConnection
       ? new RpcRemoteFsClient(this.rpcConnection.rpc)
       : new SftpRemoteFsClient(this.client);
+  }
+
+  getAdapterTransport(): AdapterTransport {
+    const { rpcConnection, activeRemoteBasePath, activeProfile } = this;
+    return {
+      client: this.buildFsClient(),
+      remoteBasePath: rpcConnection ? '' : activeRemoteBasePath ?? normalizeRemotePath(activeProfile?.remotePath ?? ''),
+      rpcConnection,
+    };
   }
 
   isAlive(): boolean {

@@ -24,7 +24,6 @@ import { SettingsTab } from './settings/SettingsTab';
 import { logger } from './util/logger';
 import { classifyToNotice } from './transport/errorTaxonomy';
 import { VaultModelBuilder } from './vault/VaultModelBuilder';
-import { FsChangeListener } from './vault/FsChangeListener';
 import { VaultPopulation, type PopulationProgress } from './vault/VaultPopulation';
 import { RenameLeafFollower } from './vault/RenameLeafFollower';
 import { ObsidianRegistry } from './shadow/ObsidianRegistry';
@@ -108,7 +107,6 @@ export default class RemoteSshPlugin extends Plugin {
   /** Status-bar indicator wired to the transferTracker. */
   private largeTransferBar: LargeTransferBar | null = null;
   /** Owns the daemon fs.watch subscription + notification dispatch. */
-  private fsChangeListener!: FsChangeListener;
   /**
    * #342 push half: watches the shadow vault's local config dir and
    * backs up per-device Obsidian settings. Lives only for the
@@ -148,8 +146,6 @@ export default class RemoteSshPlugin extends Plugin {
       );
     }
 
-    this.fsChangeListener = new FsChangeListener(this.app);
-
     const client = new SftpClient(
       this.authResolver,
       this.hostKeyStore,
@@ -188,7 +184,6 @@ export default class RemoteSshPlugin extends Plugin {
       this.app,
       this.manifest,
       this.conn,
-      this.fsChangeListener,
       this.pendingEditsBar,
       () => this.settings,
       this.transferTracker,
@@ -773,6 +768,7 @@ export default class RemoteSshPlugin extends Plugin {
     }
     const run = { adapter: this.adapterMgr.dataAdapter };
     this.reconnectRun = run;
+    this.adapterMgr.pauseForReconnect(run);
     this.settingsRecovery = run;
     this.deviceSettings?.pause();
     const currentAdapter = () => {
@@ -785,30 +781,10 @@ export default class RemoteSshPlugin extends Plugin {
     this.setState(SyncState.RECONNECTING);
     await this.conn.startReconnect({
       maxRetries,
-      setAdapterReconnecting: (on) => currentAdapter()?.setReconnecting(on),
       onState: (s) => {
         if (this.reconnectRun === run) this.onReconnectStateChange(s, currentAdapter());
       },
-      hooks: {
-        swapClient: (client) => {
-          const da = currentAdapter();
-          if (!da) return;
-          da.setReconnecting(true);
-          da.swapClient(client, this.conn.rpcConnection ? '' : this.conn.activeRemoteBasePath ?? undefined);
-        },
-        prepareListenerForReconnect: () => {
-          if (this.reconnectRun === run) this.fsChangeListener.prepareForReconnect();
-        },
-        resumeListenerAfterReconnect: async (rpc) => {
-          const da = currentAdapter();
-          if (da) {
-            await this.fsChangeListener.resumeAfterReconnect({
-              rpcConnection: rpc,
-              dataAdapter: da,
-            });
-          }
-        },
-      },
+      handoff: (transport) => this.adapterMgr.handoffReconnect(run, transport),
     });
   }
 

@@ -23,9 +23,9 @@ import { OfflineQueue } from '../offline/OfflineQueue';
 import { QueueReplayer } from '../offline/QueueReplayer';
 import { PendingEditsBar } from '../ui/PendingEditsBar';
 import { PendingEditsModal } from '../ui/PendingEditsModal';
-import type { ConnectionManager } from '../ConnectionManager';
+import type { AdapterTransport, ConnectionManager } from '../ConnectionManager';
 import { ConnectionManager as CM } from '../ConnectionManager';
-import type { FsChangeListener } from '../vault/FsChangeListener';
+import { FsChangeListener } from '../vault/FsChangeListener';
 import type { TransferTracker } from '../util/TransferTracker';
 import { PathMapper } from '../path/PathMapper';
 import { logger } from '../util/logger';
@@ -94,13 +94,14 @@ export class AdapterManager {
   private materializedCache: MaterializedCache | null = null;
   private localWriteWatcher: LocalWriteWatcher | null = null;
   private fsModulePatcher: FsModulePatcher | null = null;
+  private fsChangeListener: FsChangeListener | null = null;
   private lifetime: { active: boolean } | null = null;
+  private reconnectRun: object | null = null;
 
   constructor(
     private readonly app: App,
     private readonly manifest: PluginManifest,
     private readonly conn: ConnectionManager,
-    private readonly fsChangeListener: FsChangeListener,
     private readonly pendingEditsBar: PendingEditsBar,
     private readonly getSettings: () => PluginSettings,
     private readonly transferTracker: TransferTracker | null = null,
@@ -112,6 +113,24 @@ export class AdapterManager {
 
   isPatched(): boolean {
     return this.patcher?.isPatched() ?? false;
+  }
+
+  pauseForReconnect(run: object): void {
+    this.reconnectRun = run;
+    this.fsChangeListener?.unbind();
+    this._dataAdapter?.setReconnecting(true);
+  }
+
+  async handoffReconnect(run: object, transport: AdapterTransport): Promise<void> {
+    if (this.reconnectRun !== run) return;
+    this.reconnectRun = null;
+    // A patch still opening resources reads the new transport when it installs.
+    this._dataAdapter?.swapClient(transport.client, transport.remoteBasePath);
+    await this.bindWatch(transport);
+  }
+
+  private async bindWatch({ rpcConnection, client }: AdapterTransport): Promise<void> {
+    if (rpcConnection) await this.fsChangeListener?.bind(rpcConnection.rpc, client);
   }
 
   /**
@@ -247,9 +266,9 @@ export class AdapterManager {
     // A reconnect can finish while the bridge or queue opens. Capture its
     // client and path together at install time. The daemon owns its vault root,
     // while SFTP needs the profile's root prefixed onto vault-relative paths.
-    const fsClient = this.conn.buildFsClient();
-    const transportLabel = this.conn.rpcConnection ? 'RPC' : 'SFTP';
-    const adapterRemoteBase = this.conn.rpcConnection ? '' : this.conn.activeRemoteBasePath;
+    const transport = this.conn.getAdapterTransport();
+    const { client: fsClient, remoteBasePath, rpcConnection } = transport;
+    const transportLabel = rpcConnection ? 'RPC' : 'SFTP';
     const conflictResolver = new ConflictResolver(
       fsClient,
       this.readCache,
@@ -259,7 +278,7 @@ export class AdapterManager {
     );
     this._dataAdapter = new SftpDataAdapter(
       fsClient,
-      adapterRemoteBase,
+      remoteBasePath,
       this.readCache,
       this.dirCache,
       this.app.vault.getName(),
@@ -272,6 +291,7 @@ export class AdapterManager {
       this.transferTracker,
       physical,
     );
+    if (this.reconnectRun) this._dataAdapter.setReconnecting(true);
     this.patcher = new AdapterPatcher(targetAdapter, this._dataAdapter);
     try {
       this.patcher.patch(PATCHED_METHODS);
@@ -312,29 +332,16 @@ export class AdapterManager {
     this._dataAdapter.setMaterializedCache(this.materializedCache);
 
     const localOpRegistry = new LocalOpRegistry();
-    this._dataAdapter.setWriterReflector(
-      new VaultModelBuilder(this.app.vault, { TFile, TFolder }),
-    );
+    const builder = new VaultModelBuilder(this.app.vault, { TFile, TFolder });
+    this._dataAdapter.setWriterReflector(builder);
     this._dataAdapter.setLocalOpRegistry(localOpRegistry);
+    this.fsChangeListener = new FsChangeListener(this._dataAdapter, mapper, localOpRegistry, builder);
     if (eligible) {
       this.activateCompatibility(this._dataAdapter, this.materializedCache!,
         shadowBasePath, configDir, settings, ignoreDirs, physical, lifetime);
     }
 
-    // The live-update subscription is only meaningful on RPC (SFTP has
-    // no notification channel). On RPC the daemon also echoes our own
-    // writes back; the shared registry lets FsChangeListener drop that
-    // echo so it doesn't double-fire what the reflector already did.
-    // Multi-client changes never pass through `record`, so other
-    // clients' echoes still apply.
-    if (this.conn.rpcConnection) {
-      void this.fsChangeListener.subscribe({
-        rpcConnection: this.conn.rpcConnection,
-        dataAdapter: this._dataAdapter,
-        pathMapper: mapper,
-        localOpRegistry,
-      });
-    }
+    if (!this.reconnectRun) void this.bindWatch(transport);
 
     return true;
   }
@@ -428,18 +435,17 @@ export class AdapterManager {
   restore(): void {
     if (this.lifetime) this.lifetime.active = false;
     this.lifetime = null;
+    this.reconnectRun = null;
     const clean = (label: string, action: () => void): void => {
       try { action(); } catch (e) { logger.error(`${label}: ${errorMessage(e)}`); }
     };
+    clean('Remote watch unbind', () => this.fsChangeListener?.unbind());
+    this.fsChangeListener = null;
     clean('Local write watcher stop', () => this.localWriteWatcher?.stop());
     this.localWriteWatcher = null;
     clean('Node fs restore', () => this.fsModulePatcher?.restore());
     this.fsModulePatcher = null;
     clean('Detach materialised cache', () => this._dataAdapter?.setMaterializedCache(null));
-    // Drop the watch subscription before tearing the adapter down so
-    // any in-flight fs.changed callbacks find a still-valid adapter
-    // (or, if the handler races, a null `dataAdapter` which it tolerates).
-    clean('Remote watch unsubscribe', () => this.fsChangeListener.unsubscribe(this.conn.rpcConnection));
     const wasPatched = this.patcher?.isPatched() ?? false;
     if (wasPatched) {
       try {
