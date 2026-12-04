@@ -25,6 +25,7 @@ import { tryReuseExistingDaemon } from '../src/transport/DaemonProbe';
 import { establishRpcConnection } from '../src/transport/RpcConnection';
 import type { SshProfile } from '../src/types';
 import { deferred } from './helpers/deferred';
+import { makeWatchRpc } from './helpers/watchRpc';
 
 describe('ConnectionManager static helpers', () => {
   it('resolveClientId sanitizes explicit clientId overrides', () => {
@@ -208,6 +209,27 @@ describe('ConnectionManager.startRpcSession — daemon binary fallback (#397)', 
 
     expect(ensureDaemonBinary).not.toHaveBeenCalled();
     expect(deployMock.mock.calls[0][0]).toMatchObject({ localBinaryPath: '/local/daemon' });
+  });
+
+  it('closes a superseded handshake without replacing the live RPC', async () => {
+    const mgr = new ConnectionManager(makeClient(), { locateDaemonBinary: () => '/local/daemon', ensureDaemonBinary: vi.fn() });
+    const handshake = deferred<Awaited<ReturnType<typeof establishRpcConnection>>>();
+    estRpc.mockReturnValueOnce(handshake.promise);
+    const stale = makeWatchRpc('stale').connection;
+    const recovered = makeWatchRpc('recovered').connection;
+    const staleClosed = vi.spyOn(stale, 'close');
+    const recoveredClosed = vi.spyOn(recovered, 'close');
+    let current = true;
+    const opening = mgr.startRpcSession(profile, 'work', () => current);
+    await vi.waitFor(() => expect(estRpc).toHaveBeenCalledOnce());
+
+    current = false;
+    mgr.rpcConnection = recovered;
+    handshake.resolve(stale);
+    await opening;
+    expect(mgr.rpcConnection).toBe(recovered);
+    expect(staleClosed).toHaveBeenCalledOnce();
+    expect(recoveredClosed).not.toHaveBeenCalled();
   });
 
   it('#406 I-1: a reconnect downgrades to SFTP when the daemon is unavailable (does NOT throw into the retry loop)', async () => {

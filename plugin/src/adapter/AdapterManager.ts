@@ -126,6 +126,10 @@ export class AdapterManager {
     this._dataAdapter?.setReconnecting(true);
   }
 
+  isReconnectCurrent(run: object): boolean {
+    return this.reconnect?.run === run;
+  }
+
   async handoffReconnect(run: object, transport: AdapterTransport): Promise<void> {
     const reconnect = this.reconnect;
     if (reconnect?.run !== run) return;
@@ -134,20 +138,25 @@ export class AdapterManager {
       this._dataAdapter.swapClient(transport.client, transport.remoteBasePath);
     } else if (transport.rpcConnection) {
       // A patch opening resources installs on this transport. Wait for it
-      // so recovery also waits for its best-effort watch acquisition.
-      await this.lifetime?.installation?.catch(() => false);
+      // so recovery also waits for its best-effort watch acquisition. Yield
+      // before choosing the patch so one starting in this turn can join.
+      await Promise.resolve();
+      if (this.reconnect !== reconnect) return;
+      const installation = this.lifetime?.installation;
+      if (installation) await installation.catch(() => false);
     }
-    if (this.reconnect === reconnect) await this.bindWatch(transport);
+    if (this.reconnect === reconnect) return this.bindWatch(transport);
   }
 
-  finishReconnect(run: object): void {
-    if (this.reconnect?.run !== run) return;
+  finishReconnect(run: object): boolean {
+    if (!this.isReconnectCurrent(run)) return false;
     this.reconnect = null;
     this._dataAdapter?.setReconnecting(false);
+    return true;
   }
 
-  private async bindWatch({ rpcConnection, client }: AdapterTransport): Promise<void> {
-    if (rpcConnection) await this.fsChangeListener?.bind(rpcConnection.rpc, client);
+  private bindWatch({ rpcConnection, client }: AdapterTransport): Promise<void> | undefined {
+    return rpcConnection ? this.fsChangeListener?.bind(rpcConnection.rpc, client) : undefined;
   }
 
   /**

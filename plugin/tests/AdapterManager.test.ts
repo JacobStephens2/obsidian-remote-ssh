@@ -95,6 +95,156 @@ function harness(settings = {}, eligible = true, filesystemBacked = true, queueD
 }
 
 describe('AdapterManager fs.changed lifetime', () => {
+  it('recovery waits for a patch started during its handoff', async () => {
+    const entered = deferred<void>();
+    const resume = deferred<void>();
+    const queueDisk = {
+      ...fs.promises,
+      readFile: async (...args: Parameters<typeof fs.promises.readFile>) => {
+        entered.resolve();
+        await resume.promise;
+        return fs.promises.readFile(...args);
+      },
+    };
+    const h = harness({}, false, true, queueDisk as typeof fs.promises);
+    const run = {};
+    h.mgr.pauseForReconnect(run);
+    const rpc = makeWatchRpc();
+    const watch = deferred<{ subscriptionId: string }>();
+    rpc.call.mockReturnValueOnce(watch.promise);
+    h.conn.rpcConnection = rpc.connection;
+    const recovered = vi.fn();
+    const handoff = h.mgr.handoffReconnect(run, h.conn.getAdapterTransport()).then(recovered);
+    const patch = h.mgr.patch();
+    await entered.promise;
+    try {
+      resume.resolve();
+      await vi.waitFor(() => expect(rpc.call).toHaveBeenCalledExactlyOnceWith('fs.watch', { path: '', recursive: true }));
+      expect(recovered).not.toHaveBeenCalled();
+    } finally {
+      watch.resolve({ subscriptionId: 'sub-1' });
+      await Promise.all([patch, handoff]);
+    }
+  });
+
+  it('keeps the recovered watch when an older daemon restart settles', async () => {
+    type ReconnectOptions = Parameters<import('../src/ConnectionManager').ConnectionManager['startReconnect']>[0];
+    const { default: RemoteSshPlugin } = await import('../src/main');
+    const h = harness({}, false);
+    const initial = makeWatchRpc('initial');
+    const recovered = makeWatchRpc('recovered');
+    const stale = makeWatchRpc('stale');
+    const stopped = deferred<void>();
+    h.conn.rpcConnection = initial.connection;
+    const conn = Object.assign(h.conn, {
+      daemonDeployer: { stop: () => stopped.promise },
+      isAlive: () => true,
+      startRpcSession: async () => { h.conn.rpcConnection = stale.connection; },
+      startReconnect: async ({ handoff, onState }: ReconnectOptions) => {
+        h.conn.rpcConnection?.close();
+        h.conn.rpcConnection = recovered.connection;
+        await handoff(h.conn.getAdapterTransport());
+        onState({ kind: 'recovered' });
+      },
+    });
+    expect(await h.mgr.patch()).toBe(true);
+    const plugin = new RemoteSshPlugin(new obsidian.App() as never);
+    const dependencies = plugin as unknown as {
+      conn: typeof conn;
+      adapterMgr: typeof h.mgr;
+      settings: { reconnectMaxRetries: number };
+      startReconnect(): Promise<void>;
+    };
+    dependencies.conn = conn;
+    dependencies.adapterMgr = h.mgr;
+    dependencies.settings = { reconnectMaxRetries: 1 };
+    const restarting = plugin.restartDaemon();
+    try {
+      await dependencies.startReconnect();
+      expect(recovered.notifications.size).toBe(1);
+    } finally {
+      stopped.resolve();
+      await restarting.catch(() => undefined);
+    }
+    recovered.notify({ subscriptionId: 'recovered', path: 'live.md', event: 'created' });
+    await vi.waitFor(() => expect(h.vault.fileMap['live.md']).toBeInstanceOf(TFile));
+  });
+
+  it('flushes edits acknowledged during daemon restart', async () => {
+    const { default: RemoteSshPlugin } = await import('../src/main');
+    const h = harness({}, false);
+    const replay = vi.spyOn(h.mgr, 'replayOfflineQueue');
+    const first = makeWatchRpc('old');
+    const replacement = makeWatchRpc('new');
+    const watch = deferred<{ subscriptionId: string }>();
+    replacement.call.mockReturnValueOnce(watch.promise);
+    h.conn.rpcConnection = first.connection;
+    const conn = Object.assign(h.conn, {
+      daemonDeployer: null,
+      isAlive: () => true,
+      startRpcSession: async () => { h.conn.rpcConnection = replacement.connection; },
+    });
+    expect(await h.mgr.patch()).toBe(true);
+    const plugin = new RemoteSshPlugin(new obsidian.App() as never);
+    const dependencies = plugin as unknown as { conn: typeof conn; adapterMgr: typeof h.mgr };
+    dependencies.conn = conn;
+    dependencies.adapterMgr = h.mgr;
+    const restarting = plugin.restartDaemon();
+    try {
+      await vi.waitFor(() => expect(replacement.call).toHaveBeenCalledExactlyOnceWith(
+        'fs.watch', { path: '', recursive: true },
+      ));
+      await h.mgr.dataAdapter!.write('note.md', 'saved during restart');
+      expect(h.remote.writeBinary).not.toHaveBeenCalled();
+    } finally {
+      watch.resolve({ subscriptionId: 'new' });
+      await restarting;
+    }
+    await vi.waitFor(() => expect(h.remote.writeBinary).toHaveBeenCalledOnce());
+    await replay.mock.results[0].value;
+  });
+
+  it('replays edits accepted while a manual daemon restart is in progress', async () => {
+    const { default: RemoteSshPlugin } = await import('../src/main');
+    const h = harness({}, false);
+    const replay = vi.spyOn(h.mgr, 'replayOfflineQueue');
+    const first = makeWatchRpc('old');
+    const replacement = makeWatchRpc('new');
+    const deploymentStarted = deferred<void>();
+    const completeDeployment = deferred<void>();
+    h.conn.rpcConnection = first.connection;
+    const conn = Object.assign(h.conn, {
+      daemonDeployer: null,
+      isAlive: () => true,
+      startRpcSession: async () => {
+        deploymentStarted.resolve();
+        await completeDeployment.promise;
+        h.conn.rpcConnection = replacement.connection;
+      },
+    });
+    expect(await h.mgr.patch()).toBe(true);
+    const plugin = new RemoteSshPlugin(new obsidian.App() as never);
+    const dependencies = plugin as unknown as { conn: typeof conn; adapterMgr: typeof h.mgr };
+    dependencies.conn = conn;
+    dependencies.adapterMgr = h.mgr;
+
+    const restarting = plugin.restartDaemon();
+    await deploymentStarted.promise;
+    try {
+      await h.mgr.dataAdapter!.write('during-restart.md', 'queued edit');
+      expect(h.remote.writeBinary).not.toHaveBeenCalled();
+    } finally {
+      completeDeployment.resolve();
+      await restarting;
+    }
+
+    await vi.waitFor(() => expect(h.remote.writeBinary).toHaveBeenCalledOnce());
+    expect(h.remote.writeBinary.mock.calls[0].slice(0, 2)).toEqual([
+      'during-restart.md', Buffer.from('queued edit'),
+    ]);
+    await replay.mock.results[0].value;
+  });
+
   it('reacquires the patched adapter watch after a manual daemon restart', async () => {
     const { default: RemoteSshPlugin } = await import('../src/main');
     const h = harness({}, false);

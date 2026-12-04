@@ -438,21 +438,26 @@ export default class RemoteSshPlugin extends Plugin {
     if (!profile || !basePath) throw new Error('No active profile');
     if (this.reconnectRun) throw new Error('Automatic reconnect is in progress');
     const run = {};
+    const isCurrent = () => this.adapterMgr.isReconnectCurrent(run);
     this.adapterMgr.pauseForReconnect(run);
+    let finished: boolean;
     try {
       if (this.conn.daemonDeployer && this.conn.isAlive()) {
         try { await this.conn.daemonDeployer.stop(); } catch { /* best effort */ }
       }
+      if (!isCurrent()) throw new Error('Daemon restart was superseded');
       if (this.conn.rpcConnection) {
         try { this.conn.rpcConnection.close(); } catch { /* already dead */ }
         this.conn.rpcConnection = null;
       }
       this.conn.daemonDeployer = null;
-      await this.conn.startRpcSession(profile, basePath);
+      await this.conn.startRpcSession(profile, basePath, isCurrent);
+      if (!isCurrent()) throw new Error('Daemon restart was superseded');
       await this.adapterMgr.handoffReconnect(run, this.conn.getAdapterTransport());
     } finally {
-      this.adapterMgr.finishReconnect(run);
+      finished = this.adapterMgr.finishReconnect(run);
     }
+    if (finished) void this.adapterMgr.replayOfflineQueue('after-reconnect');
   }
 
   async saveSettings() {

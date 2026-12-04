@@ -82,7 +82,11 @@ export class ConnectionManager {
    * the `auth` + `server.info` handshake. On success `rpcConnection`
    * and `daemonDeployer` are populated.
    */
-  async startRpcSession(profile: SshProfile, effectivePath: string): Promise<void> {
+  async startRpcSession(
+    profile: SshProfile,
+    effectivePath: string,
+    isCurrent: () => boolean = () => true,
+  ): Promise<void> {
     // Prefer a locally-staged binary (dev builds); otherwise download +
     // cache the right per-arch binary from the GitHub release (the path
     // community-store installs take, since the package can't ship it).
@@ -110,6 +114,10 @@ export class ConnectionManager {
     const absVaultRoot = resolveRemotePath(effectivePath, home);
 
     const reused = await tryReuseExistingDaemon(this.client, absSocketPath, absTokenPath);
+    if (!isCurrent()) {
+      reused?.close();
+      return;
+    }
     if (reused) {
       // A daemon is already running, but its vault-root was fixed at
       // its deploy time. If the profile's remotePath changed (or the
@@ -155,11 +163,17 @@ export class ConnectionManager {
       remoteSocketPath,
       remoteTokenPath,
     });
+    if (!isCurrent()) return;
     this.daemonDeployer = deployer;
     logger.info(`startRpcSession: daemon up; token len=${deploy.token.length}`);
 
     const stream = await this.client.openUnixStream(deploy.remoteSocketPath);
-    this.rpcConnection = await establishRpcConnection({ stream, token: deploy.token });
+    const rpcConnection = await establishRpcConnection({ stream, token: deploy.token });
+    if (!isCurrent()) {
+      rpcConnection.close();
+      return;
+    }
+    this.rpcConnection = rpcConnection;
     logger.info(
       `startRpcSession: handshake complete; daemon ${this.rpcConnection.info.version} ` +
       `(protocol v${this.rpcConnection.info.protocolVersion})`,
@@ -207,8 +221,8 @@ export class ConnectionManager {
       logger.info('startReconnect: auto-reconnect disabled (reconnectMaxRetries <= 0)');
       return;
     }
-    const manager = new ReconnectManager({
-      attempt: () => this.reconnectAttempt(opts.handoff),
+    const manager: ReconnectManager = new ReconnectManager({
+      attempt: () => this.reconnectAttempt(opts.handoff, () => this.reconnectManager === manager),
       onState: opts.onState,
       backoff: { ...DEFAULT_BACKOFF, maxRetries: opts.maxRetries },
     });
@@ -220,13 +234,17 @@ export class ConnectionManager {
    * One reconnect pass: re-establish SSH, redeploy RPC if needed,
    * rebind the adapter client, and re-subscribe the fs listener.
    */
-  private async reconnectAttempt(handoff: (transport: AdapterTransport) => Promise<void>): Promise<void> {
+  private async reconnectAttempt(
+    handoff: (transport: AdapterTransport) => Promise<void>,
+    isCurrent: () => boolean,
+  ): Promise<void> {
     const profile = this.activeProfile;
     if (!profile) throw new Error('no active profile');
 
     if (!this.client.isAlive()) {
       await this.client.connect(profile);
     }
+    if (!isCurrent()) return;
 
     const transport = profile.transport ?? 'sftp';
     if (this.rpcConnection) {
@@ -236,7 +254,7 @@ export class ConnectionManager {
     if (transport === 'rpc') {
       const effectivePath = this.activeRemoteBasePath ?? normalizeRemotePath(profile.remotePath);
       try {
-        await this.startRpcSession(profile, effectivePath);
+        await this.startRpcSession(profile, effectivePath, isCurrent);
       } catch (e) {
         // Same downgrade the initial connect does (main.ts connectProfile):
         // a permanent daemon-unavailable condition (unsupported arch /
@@ -252,7 +270,7 @@ export class ConnectionManager {
       }
     }
 
-    await handoff(this.getAdapterTransport());
+    if (isCurrent()) await handoff(this.getAdapterTransport());
   }
 
   cancelReconnect(): void {
