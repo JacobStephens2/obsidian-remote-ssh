@@ -32,7 +32,7 @@ import type { ReadCache } from '../cache/ReadCache';
 import type { DirCache } from '../cache/DirCache';
 import type { PathMapper } from '../path/PathMapper';
 import type { ResourceBridge } from './ResourceBridge';
-import type { RemoteEntry } from '../types';
+import type { RemoteEntry, RemoteStat } from '../types';
 import type { AncestorTracker } from '../conflict/AncestorTracker';
 import type { ConflictResolver, ConnectedWriteRequest } from '../conflict/ConflictResolver';
 import type { OfflineQueue, QueuedOp } from '../offline/OfflineQueue';
@@ -43,6 +43,16 @@ import { isPreconditionFailed } from '../proto/rpcError';
 import { errorMessage } from "../util/errorMessage";
 
 export type { ThreeWayPanes, TextConflictDecision } from '../conflict/ConflictResolver';
+
+export function toObsidianStat(stat: RemoteStat): Stat {
+  return {
+    type: stat.isDirectory ? 'folder' : 'file',
+    // Remote filesystems expose mtime, which also serves as the fallback ctime.
+    ctime: stat.mtime,
+    mtime: stat.mtime,
+    size: stat.size,
+  };
+}
 
 /**
  * Implementation of Obsidian's `DataAdapter` over a `RemoteFsClient`.
@@ -413,15 +423,7 @@ export class SftpDataAdapter {
   async stat(normalizedPath: string): Promise<Stat | null> {
     if (this.reconnecting) throw reconnectingError();
     try {
-      const s = await this.client.stat(this.toRemote(normalizedPath));
-      return {
-        type: s.isDirectory ? 'folder' : 'file',
-        // SFTP only exposes mtime; reuse it as ctime so callers get a
-        // monotonically reasonable value rather than 0.
-        ctime: s.mtime,
-        mtime: s.mtime,
-        size: s.size,
-      };
+      return toObsidianStat(await this.client.stat(this.toRemote(normalizedPath)));
     } catch {
       return null;
     }

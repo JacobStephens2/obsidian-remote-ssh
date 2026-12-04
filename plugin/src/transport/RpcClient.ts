@@ -100,6 +100,7 @@ export class RpcClient {
   /** Close the underlying stream; pending calls reject. */
   close(): void {
     if (this.closed) return;
+    this.handleClose();
     this.framed.close();
   }
 

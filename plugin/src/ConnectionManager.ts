@@ -36,14 +36,11 @@ export interface ConnectionDeps {
  */
 export class DaemonUnavailableError extends Error {}
 
-/**
- * Hooks the reconnect attempt calls after re-establishing the transport
- * so the plugin can rebind the adapter and fs-change listener.
- */
-export interface ReconnectAdapterHooks {
-  swapClient(newClient: RemoteFsClient): void;
-  prepareListenerForReconnect(): void;
-  resumeListenerAfterReconnect(rpcConn: RpcConnectionHandle): Promise<void>;
+/** The filesystem client, path base and notification channel of one transport. */
+export interface AdapterTransport {
+  client: RemoteFsClient;
+  remoteBasePath: string;
+  rpcConnection: RpcConnectionHandle | null;
 }
 
 /**
@@ -85,7 +82,11 @@ export class ConnectionManager {
    * the `auth` + `server.info` handshake. On success `rpcConnection`
    * and `daemonDeployer` are populated.
    */
-  async startRpcSession(profile: SshProfile, effectivePath: string): Promise<void> {
+  async startRpcSession(
+    profile: SshProfile,
+    effectivePath: string,
+    isCurrent: () => boolean = () => true,
+  ): Promise<void> {
     // Prefer a locally-staged binary (dev builds); otherwise download +
     // cache the right per-arch binary from the GitHub release (the path
     // community-store installs take, since the package can't ship it).
@@ -113,6 +114,10 @@ export class ConnectionManager {
     const absVaultRoot = resolveRemotePath(effectivePath, home);
 
     const reused = await tryReuseExistingDaemon(this.client, absSocketPath, absTokenPath);
+    if (!isCurrent()) {
+      reused?.close();
+      return;
+    }
     if (reused) {
       // A daemon is already running, but its vault-root was fixed at
       // its deploy time. If the profile's remotePath changed (or the
@@ -158,11 +163,17 @@ export class ConnectionManager {
       remoteSocketPath,
       remoteTokenPath,
     });
+    if (!isCurrent()) return;
     this.daemonDeployer = deployer;
     logger.info(`startRpcSession: daemon up; token len=${deploy.token.length}`);
 
     const stream = await this.client.openUnixStream(deploy.remoteSocketPath);
-    this.rpcConnection = await establishRpcConnection({ stream, token: deploy.token });
+    const rpcConnection = await establishRpcConnection({ stream, token: deploy.token });
+    if (!isCurrent()) {
+      rpcConnection.close();
+      return;
+    }
+    this.rpcConnection = rpcConnection;
     logger.info(
       `startRpcSession: handshake complete; daemon ${this.rpcConnection.info.version} ` +
       `(protocol v${this.rpcConnection.info.protocolVersion})`,
@@ -198,9 +209,8 @@ export class ConnectionManager {
    */
   async startReconnect(opts: {
     maxRetries: number;
-    setAdapterReconnecting: (on: boolean) => void;
     onState: (s: ReconnectState) => void;
-    hooks: ReconnectAdapterHooks;
+    handoff: (transport: AdapterTransport) => Promise<void>;
   }): Promise<void> {
     if (this.reconnectManager?.isActive()) return;
     if (!this.activeProfile) {
@@ -211,9 +221,8 @@ export class ConnectionManager {
       logger.info('startReconnect: auto-reconnect disabled (reconnectMaxRetries <= 0)');
       return;
     }
-    opts.setAdapterReconnecting(true);
-    const manager = new ReconnectManager({
-      attempt: () => this.reconnectAttempt(opts.hooks),
+    const manager: ReconnectManager = new ReconnectManager({
+      attempt: () => this.reconnectAttempt(opts.handoff, () => this.reconnectManager === manager),
       onState: opts.onState,
       backoff: { ...DEFAULT_BACKOFF, maxRetries: opts.maxRetries },
     });
@@ -225,13 +234,17 @@ export class ConnectionManager {
    * One reconnect pass: re-establish SSH, redeploy RPC if needed,
    * rebind the adapter client, and re-subscribe the fs listener.
    */
-  private async reconnectAttempt(hooks: ReconnectAdapterHooks): Promise<void> {
+  private async reconnectAttempt(
+    handoff: (transport: AdapterTransport) => Promise<void>,
+    isCurrent: () => boolean,
+  ): Promise<void> {
     const profile = this.activeProfile;
     if (!profile) throw new Error('no active profile');
 
     if (!this.client.isAlive()) {
       await this.client.connect(profile);
     }
+    if (!isCurrent()) return;
 
     const transport = profile.transport ?? 'sftp';
     if (this.rpcConnection) {
@@ -241,13 +254,13 @@ export class ConnectionManager {
     if (transport === 'rpc') {
       const effectivePath = this.activeRemoteBasePath ?? normalizeRemotePath(profile.remotePath);
       try {
-        await this.startRpcSession(profile, effectivePath);
+        await this.startRpcSession(profile, effectivePath, isCurrent);
       } catch (e) {
         // Same downgrade the initial connect does (main.ts connectProfile):
         // a permanent daemon-unavailable condition (unsupported arch /
         // declined / download failed) must NOT be retried by
         // ReconnectManager. Continue with rpcConnection still null so
-        // buildFsClient() yields an SFTP client. Any other error propagates
+        // the handoff uses an SFTP client. Any other error propagates
         // to the reconnect retry loop as before.
         if (e instanceof DaemonUnavailableError) {
           logger.warn(`reconnectAttempt: daemon unavailable, continuing on SFTP: ${e.message}`);
@@ -257,12 +270,7 @@ export class ConnectionManager {
       }
     }
 
-    hooks.swapClient(this.buildFsClient());
-
-    hooks.prepareListenerForReconnect();
-    if (this.rpcConnection) {
-      await hooks.resumeListenerAfterReconnect(this.rpcConnection);
-    }
+    if (isCurrent()) await handoff(this.getAdapterTransport());
   }
 
   cancelReconnect(): void {
@@ -273,11 +281,13 @@ export class ConnectionManager {
 
   // ─── helpers ──────────────────────────────────────────────────────
 
-  /** Build an appropriate RemoteFsClient for the current transport. */
-  buildFsClient(): RemoteFsClient {
-    return this.rpcConnection
-      ? new RpcRemoteFsClient(this.rpcConnection.rpc)
-      : new SftpRemoteFsClient(this.client);
+  getAdapterTransport(): AdapterTransport {
+    const { rpcConnection, activeRemoteBasePath, activeProfile } = this;
+    return {
+      client: rpcConnection ? new RpcRemoteFsClient(rpcConnection.rpc) : new SftpRemoteFsClient(this.client),
+      remoteBasePath: rpcConnection ? '' : activeRemoteBasePath ?? normalizeRemotePath(activeProfile?.remotePath ?? ''),
+      rpcConnection,
+    };
   }
 
   isAlive(): boolean {
