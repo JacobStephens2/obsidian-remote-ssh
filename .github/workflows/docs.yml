@@ -11,17 +11,20 @@ on:
       - "docs/**"
       - ".github/workflows/docs.yml"
 
-# gh-pages deploy requires write access to contents
+# Read-only by default. Only the deploy job, which pushes gh-pages,
+# gets contents: write, so pull_request runs never hold a write token.
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: docs-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  build-deploy:
+  build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -62,10 +65,17 @@ jobs:
       #   - dev     : push next      OR PR whose base is next (or any
       #               other PR — build-only, never deployed, so the
       #               exact URL doesn't matter, just that it builds)
+      # The github context comes in through env and is compared as quoted
+      # shell variables, not spliced into the script text. Custom names on
+      # purpose: Actions ignores env entries that reuse GITHUB_* names.
       - name: Resolve docs channel
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
-          if [[ "${{ github.event_name }}" == "push" && "${{ github.ref_name }}" == "main" ]] \
-             || [[ "${{ github.event_name }}" == "pull_request" && "${{ github.base_ref }}" == "main" ]]; then
+          if [[ "$EVENT_NAME" == "push" && "$REF_NAME" == "main" ]] \
+             || [[ "$EVENT_NAME" == "pull_request" && "$BASE_REF" == "main" ]]; then
             echo "QUARTZ_BASE_URL=codes.sota-shimozono.com/obsidian-remote-ssh"     >> "$GITHUB_ENV"
             echo "DOCS_CHANNEL=stable" >> "$GITHUB_ENV"
           else
@@ -80,6 +90,33 @@ jobs:
         # (npx fell back to a non-executable shim on the main-branch run).
         # QUARTZ_BASE_URL comes from the resolve step via $GITHUB_ENV.
         run: node ./quartz/bootstrap-cli.mjs build -d docs
+
+      # Hand the built site to the deploy job. include-hidden-files keeps
+      # Quartz's .nojekyll, which upload-artifact drops by default.
+      - name: Upload built site
+        uses: actions/upload-artifact@v7
+        with:
+          name: docs-site
+          path: public
+          if-no-files-found: error
+          include-hidden-files: true
+
+  deploy:
+    needs: build
+    # Push to main or next only. Pull requests stop after build.
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/next')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # github-pages-deploy-action pushes from a git checkout of this repo.
+      - uses: actions/checkout@v7
+
+      - name: Download built site
+        uses: actions/download-artifact@v8
+        with:
+          name: docs-site
+          path: public
 
       # ── Deploy (push to a release branch only — never on PRs) ────────────
       - name: Deploy — stable → gh-pages root
