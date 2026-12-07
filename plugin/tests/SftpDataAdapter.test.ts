@@ -10,6 +10,7 @@ import { DeviceSettingsSync } from '../src/shadow/DeviceSettingsSync';
 import { deferred } from './helpers/deferred';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import * as os from 'node:os';
 import type { RemoteEntry, RemoteStat } from '../src/types';
 
@@ -1907,6 +1908,102 @@ describe('SftpDataAdapter — the materialised cache and the config tree', () =>
     // point is that it never reaches the cache either way.
     expect(adapter.materializeSync('.obsidian/plugins/x/main.js')).toBe(false);
     expect([...owned]).toEqual([]);
+  });
+});
+
+describe('SftpDataAdapter — local path resolution stays inside the shadow vault', () => {
+  const makeAdapter = (root: string, withMapper = false) => {
+    const fake = makeFakeClient();
+    return new SftpDataAdapter(
+      fake.client, '/srv/vault', new ReadCache(), new DirCache(), 'v',
+      withMapper ? new PathMapper('client-a', '.obsidian') : null,
+      null, null, null, null,
+      root,
+    );
+  };
+  const stubCache = {
+    put: () => false,
+    has: () => false,
+    disabled: () => false,
+    isMirroredCopy: () => false,
+    forget: () => {},
+    clear: () => {},
+    bytes: () => 0,
+    size: () => 0,
+    tooBig: () => false,
+  };
+
+  it('resolves an ordinary vault path under the shadow root, and the root to itself', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'shadow-local-'));
+    try {
+      const adapter = makeAdapter(root);
+      expect(adapter.getFullPath('dir/note.md')).toBe(path.resolve(root, 'dir/note.md'));
+      expect(adapter.getFullPath('')).toBe(root);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('does not resolve a path that leaves the shadow vault', async () => {
+    const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'shadow-escape-'));
+    const root = path.join(parent, 'vault');
+    await fs.mkdir(root);
+    try {
+      const adapter = makeAdapter(root);
+      for (const p of ['../evil.md', 'a/../../evil.md', '/etc/passwd']) {
+        expect(adapter.getFullPath(p), p).toBe(root);
+        expect(adapter.getFilePath(p), p).toBe(pathToFileURL(root).href);
+      }
+    } finally {
+      await fs.rm(parent, { recursive: true, force: true });
+    }
+  });
+
+  it('does not resolve through a symlink that leaves the shadow vault', async () => {
+    const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'shadow-link-'));
+    const root = path.join(parent, 'vault');
+    const outside = path.join(parent, 'outside');
+    await fs.mkdir(root);
+    await fs.mkdir(outside);
+    await fs.writeFile(path.join(outside, 'secret.md'), 'secret');
+    try {
+      await fs.symlink(outside, path.join(root, 'alias-out'));
+      await fs.symlink(path.join(outside, 'secret.md'), path.join(root, 'link.md'));
+      const adapter = makeAdapter(root);
+      expect(adapter.getFullPath('alias-out/secret.md')).toBe(root);
+      expect(adapter.getFullPath('link.md')).toBe(root);
+    } finally {
+      await fs.rm(parent, { recursive: true, force: true });
+    }
+  });
+
+  it('still resolves through a symlink ancestor that stays inside the shadow vault', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'shadow-alias-in-'));
+    try {
+      await fs.mkdir(path.join(root, 'real'));
+      await fs.symlink(path.join(root, 'real'), path.join(root, 'alias'));
+      const adapter = makeAdapter(root);
+      expect(adapter.getFullPath('alias/note.md')).toBe(path.resolve(root, 'alias/note.md'));
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('materializeSync does not treat a file outside the shadow vault as already local', async () => {
+    const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'shadow-mat-'));
+    const root = path.join(parent, 'vault');
+    await fs.mkdir(root);
+    await fs.writeFile(path.join(parent, 'victim.md'), 'outside');
+    await fs.writeFile(path.join(root, 'inside.md'), 'inside');
+    try {
+      const adapter = makeAdapter(root, true);
+      adapter.setMaterializedCache(stubCache as never);
+      expect(adapter.materializeSync('../victim.md')).toBe(false);
+      expect(adapter.materializeSync('.obsidian/../../victim.md')).toBe(false);
+      expect(adapter.materializeSync('inside.md')).toBe(true);
+    } finally {
+      await fs.rm(parent, { recursive: true, force: true });
+    }
   });
 });
 
