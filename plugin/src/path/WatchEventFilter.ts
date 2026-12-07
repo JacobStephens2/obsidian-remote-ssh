@@ -88,9 +88,17 @@ export function interpretWatchEvent(
  * different file than the one later resolved on disk. Backslashes
  * split segments too, because on Windows a `\` the daemon sent is a
  * separator by the time the path reaches a local filesystem.
+ *
+ * Sibling: `ResourceBridge.isSafeVaultPath` guards paths served over
+ * the local HTTP bridge with the shared core of this rule (no NUL, no
+ * leading separator, no `..` segment). It deliberately tolerates the
+ * shapes this predicate rejects (`.`, empty segments, drive
+ * prefixes): it only gates a remote fetch, while a path admitted
+ * here becomes a vault-model path that later resolves on this
+ * device. Tighten the shared core in both places.
  */
 function isContainedVaultPath(p: string): boolean {
-  if (p === '' || p.startsWith('/') || p.startsWith('\\') || /^[A-Za-z]:/.test(p)) {
+  if (p === '' || p.includes('\0') || p.startsWith('/') || p.startsWith('\\') || /^[A-Za-z]:/.test(p)) {
     return false;
   }
   return p.split(/[\\/]/).every((seg) => seg !== '' && seg !== '.' && seg !== '..');

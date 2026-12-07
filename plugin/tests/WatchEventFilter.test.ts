@@ -63,6 +63,7 @@ describe('interpretWatchEvent', () => {
       'C:\\evil.md',
       '.',
       'a/./b.md',
+      'a\0b.md',
       '',
     ]) {
       expect(interpretWatchEvent(p, m), p).toBeNull();

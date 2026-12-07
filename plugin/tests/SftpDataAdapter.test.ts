@@ -1838,6 +1838,30 @@ describe('SftpDataAdapter — config write-through to the local shadow disk (#34
     // Nothing was written outside the shadow root.
     await expect(fs.stat(victim)).rejects.toThrow();
   });
+
+  it('refuses to mirror under a symlinked ancestor whose target leaves the shadow root', async () => {
+    const fake = makeFakeClient();
+    const adapter = new SftpDataAdapter(
+      fake.client, '/srv/vault', readCache, dirCache, 'v',
+      new PathMapper('host-a', '.obsidian'), null, null, null, null,
+      shadow,
+    );
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'shadow-wt-out-'));
+    try {
+      // The whole config dir is a symlink out of the shadow vault, and
+      // the mirrored file's own directory does not exist yet — so a
+      // check that only realpaths an existing parent stays silent and
+      // mkdir writes straight through the link.
+      await fs.symlink(outside, path.join(shadow, '.obsidian'));
+      await adapter.write('.obsidian/plugins/claudian/data.json', '{"a":1}');
+      await expect(
+        fs.stat(path.join(outside, 'plugins', 'claudian', 'data.json')),
+      ).rejects.toThrow();
+      expect(fake.files['/srv/vault/.obsidian/user/host-a/plugins/claudian/data.json']).toBeDefined();
+    } finally {
+      await fs.rm(outside, { recursive: true, force: true });
+    }
+  });
 });
 
 /**
