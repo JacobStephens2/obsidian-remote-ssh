@@ -20,7 +20,7 @@ import {
   type FixtureFootprint,
 } from './helpers/remote-reset';
 import { assertSshdReachable } from './helpers/sshd';
-import { logPathFor } from './helpers/log-oracle';
+import { logPathFor, waitForLog } from './helpers/log-oracle';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,47 +29,10 @@ import { fileURLToPath } from 'node:url';
  * #429 (the OPEN half) — "Claudian creates .md files in the local folder
  * instead of the remote vault".
  *
- * READ THIS BEFORE TOUCHING AN ASSERTION
- * ======================================
- * MOST OF THIS SPEC IS EXPECTED TO FAIL against the current product. That is
- * the point: it is the executable statement of the defect, and it must stay RED
- * until the product is fixed. These reds CANNOT be fixed by weakening the
- * assertions — "a file a plugin writes into the vault ends up in the vault" IS
- * the user-facing contract, and relaxing it would merely delete the bug report.
- * The only correct fixes are in the product:
- *
- *   (i)  mirror the note tree onto the shadow disk and run a local→remote
- *        watcher over it, so raw `fs` under `basePath` is a real two-way view
- *        of the vault; or
- *   (ii) patch `getFullPath` / `getFilePath` (alongside the already-patched
- *        `basePath` surface) and back them with a genuinely FS-backed view of
- *        the remote vault.
- *
- * The defect, in the code
- * -----------------------
- *  - `src/adapter/SftpDataAdapter.ts:155-166` — `get basePath()` and
- *    `getBasePath()` deliberately return the LOCAL shadow-vault root
- *    (`~/.obsidian-remote/vaults/<profile-id>/`). Its own docblock concedes the
- *    consequence: "the vault tree is virtual — served from the remote, not
- *    mirrored to disk — so raw Node `fs` here only touches the local shadow
- *    copy: reads miss remote notes, writes don't reach the remote."
- *  - `src/adapter/AdapterManager.ts:33-52` — `PATCHED_METHODS` lists the
- *    read/write/fs-op surface plus `basePath` / `getBasePath`, but NOT
- *    `getFullPath` and NOT `getFilePath`. Those two survive as the stock
- *    `FileSystemAdapter` implementations, which join onto the local base and so
- *    hand plugins a local path for a file that exists only on the remote.
- *  - `SftpDataAdapter.writeThroughConfig` mirrors only `<configDir>/**` to the
- *    local disk (that is the #342 fix). The NOTE tree is never mirrored, and
- *    nothing watches the local disk for a plugin's raw `fs` writes.
- *
- * Net effect — precisely the field report: a plugin doing
- *
- *     fs.writeFileSync(path.join(this.app.vault.adapter.basePath, 'note.md'), body)
- *
- * writes into `~/.obsidian-remote/vaults/<id>/note.md`, where the bytes sit
- * forever: invisible to the vault model, never pushed to the remote. And,
- * symmetrically, a note that DOES exist on the remote is not readable through
- * raw `fs` under `basePath`.
+ * The adapter exposes a local shadow root. On a connected vault, the
+ * write-back watcher forwards raw filesystem writes and the Node fs patch
+ * exposes the remote tree. Synchronous reads and paths can materialise
+ * bytes already in memory.
  *
  * Two execution vehicles, both real
  * ---------------------------------
@@ -236,9 +199,7 @@ test.beforeAll(async () => {
   // The bootstrap uses the remote list to stage the plugin. Keep it disabled
   // in the launcher's local list so the test can enable it after the shadow
   // adapter has started watching the local vault.
-  const localEnabledList = localPathOf(COMMUNITY_PLUGINS_REL);
-  const localEnabledIds = parseIdList(fs.readFileSync(localEnabledList, 'utf-8'));
-  fs.writeFileSync(localEnabledList, JSON.stringify(localEnabledIds.filter(id => id !== FS_PLUGIN_ID)));
+  disableFixtureForLaunch();
   obsidian = await launchObsidian(shadowVaultPath);
 
   // The adapter is only patched at layout-ready, AFTER the SSH connect. Every
@@ -249,9 +210,8 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-  // MOST OF THIS SPEC IS EXPECTED TO FAIL, so cleanup lives here — `afterAll`
-  // runs whatever the tests did — and every step inside `resetRemoteFixtures` is
-  // independently guarded, so one failure cannot skip the rest. Reverting the
+  // Cleanup lives here because `afterAll` runs even if a test fails. Each step
+  // inside `resetRemoteFixtures` is independently guarded. Reverting the
   // remote is unavoidably the harness's job: the product's enabled list is a
   // monotonic union and will never drop `e2e-fs-probe` on its own, and a fixture
   // plugin still named there is pulled in, staged and LOADED by the shadow vault
@@ -287,6 +247,12 @@ function inVaultModel(page: Page, rel: string): Promise<boolean> {
 /** Absolute path of a vault-relative note on the LOCAL shadow disk. */
 function localPathOf(relative: string): string {
   return path.join(shadowVaultPath, ...relative.split('/'));
+}
+
+function disableFixtureForLaunch(): void {
+  const enabledList = localPathOf(COMMUNITY_PLUGINS_REL);
+  const enabledIds = parseIdList(fs.readFileSync(enabledList, 'utf-8'));
+  fs.writeFileSync(enabledList, JSON.stringify(enabledIds.filter(id => id !== FS_PLUGIN_ID)));
 }
 
 test.describe('a plugin\'s view of the filesystem must be the REMOTE vault (#429)', () => {
@@ -414,11 +380,8 @@ test.describe('a plugin\'s view of the filesystem must be the REMOTE vault (#429
       .poll(() => remote.exists(PLUGIN_NOTE), {
         message:
           `#429: a plugin wrote ${PLUGIN_NOTE} under adapter.basePath (it landed at ` +
-          `${localPathOf(PLUGIN_NOTE)}, asserted above) and it never reached the remote ` +
-          'vault. SftpDataAdapter.basePath (SftpDataAdapter.ts:155-166) hands out the ' +
-          'LOCAL shadow root, and nothing mirrors or watches the note tree, so the bytes ' +
-          'stay there forever. Do NOT weaken this assertion: the fix is a mirrored note ' +
-          'tree plus a local→remote watcher, or an FS-backed view of the remote.',
+          `${localPathOf(PLUGIN_NOTE)}, asserted above), but the write-back watcher ` +
+          'never propagated it to the remote vault.',
         timeout: 20_000,
       })
       .toBe(true);
@@ -430,10 +393,8 @@ test.describe('a plugin\'s view of the filesystem must be the REMOTE vault (#429
   });
 
   /**
-   * COROLLARY — PREDICT FAIL. Set the remote aside: the file is not even in the
-   * vault the user is looking at. Nothing watches the shadow disk, so the note
-   * never enters `vault.fileMap` — it is absent from the file explorer, from
-   * search, and from every other plugin. From the user's seat it does not exist.
+   * The watcher writes through the patched adapter, which should also register
+   * the new note in the vault model for the File Explorer and other plugins.
    */
   test('a file a plugin writes under adapter.basePath appears in the vault model', async () => {
     await obsidian.page.evaluate((rel) => {
@@ -452,9 +413,7 @@ test.describe('a plugin\'s view of the filesystem must be the REMOTE vault (#429
       .poll(() => inVaultModel(obsidian.page, PLUGIN_NOTE), {
         message:
           `#429 corollary: ${PLUGIN_NOTE} was written under adapter.basePath but never ` +
-          'entered vault.fileMap — it is invisible in the file explorer, in search, and ' +
-          'to every other plugin. The note tree is virtual (SftpDataAdapter.ts:155-166) ' +
-          'and nothing watches the shadow disk for a plugin\'s raw fs writes.',
+          'entered vault.fileMap, where the File Explorer and plugins look for it.',
         timeout: 20_000,
       })
       .toBe(true);
@@ -643,21 +602,35 @@ test.describe('a plugin\'s view of the filesystem must be the REMOTE vault (#429
       'test has no vehicle. That is a product/harness failure to FIX, not to skip.',
     ).toBe(true);
 
+    // A fresh host can defer the config pull until after the first startup
+    // scan. Relaunch now that the fixture is staged so Obsidian discovers it.
+    await obsidian.cleanup();
+    disableFixtureForLaunch();
+    const since = new Date().toISOString();
+    obsidian = await launchObsidian(shadowVaultPath);
+    await waitForLog(
+      logPathFor(shadowVaultPath),
+      /LocalWriteWatcher: watching the shadow vault root/,
+      30_000,
+      'write-back watcher started after relaunch',
+      since,
+    );
+
     await obsidian.page.evaluate(async (id) => {
       const plugins = (window as unknown as {
         app?: {
           plugins?: {
             plugins?: Record<string, unknown>;
-            enablePluginAndSave?: (id: string) => Promise<void>;
-            enablePlugin?: (id: string) => Promise<void>;
+            enablePluginAndSave?: (id: string) => Promise<boolean | void>;
+            enablePlugin?: (id: string) => Promise<boolean | void>;
           };
         };
       }).app?.plugins;
       if (!plugins) throw new Error('app.plugins unavailable in the shadow window');
       if (plugins.plugins?.[id]) throw new Error(`${id} was already enabled before the test`);
-      if (plugins.enablePluginAndSave) await plugins.enablePluginAndSave(id);
-      else if (plugins.enablePlugin) await plugins.enablePlugin(id);
-      else throw new Error('app.plugins has no enablePlugin/enablePluginAndSave');
+      const enable = plugins.enablePluginAndSave ?? plugins.enablePlugin;
+      if (!enable) throw new Error('app.plugins has no enablePlugin/enablePluginAndSave');
+      if (await enable.call(plugins, id) === false) throw new Error(`Obsidian could not enable ${id}`);
     }, FS_PLUGIN_ID);
 
     const readProbe = (): Promise<FsProbeResult | null> =>
