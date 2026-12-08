@@ -288,14 +288,14 @@ export class AdapterManager {
     // stateless (only mutates the live Vault) and the adapter object
     // outlives a reconnect's swapClient, so wiring once here holds for
     // the whole patched lifetime — no per-swap re-policy needed.
-    // Bounded on-demand disk cache behind getFullPath / getFilePath and
-    // the read-through in read/readBinary. Zero budget switches the
-    // whole thing off; nothing is ever pre-fetched either way.
+    // Only direct filesystem requests use the disk cache. Background
+    // indexing reads should not create local files Obsidian can rediscover.
     if (eligible) this.materializedCache = new MaterializedCache({
       absOf: (rel) => containedShadowFile(shadowBasePath, rel, physical),
       writeFile: (abs, data) => {
         physical.mkdirSync(path.dirname(abs), { recursive: true });
-        physical.writeFileSync(abs, data);
+        // A plugin or subprocess may have created the file during the fetch.
+        physical.writeFileSync(abs, data, { flag: 'wx' });
         const s = physical.statSync(abs, { throwIfNoEntry: false });
         return s ? { size: s.size, mtimeMs: s.mtimeMs } : null;
       },
@@ -405,11 +405,10 @@ export class AdapterManager {
             entry: rel => asEntry(this.app.vault.getAbstractFileByPath(rel)),
           },
           materialize: rel => lifetime.active && da.materializeSync(rel),
-          materializeAsync: async (rel) => {
+          materializeAsync: (rel) => {
             const f = this.app.vault.getAbstractFileByPath(rel);
-            if (!lifetime.active || !(f instanceof TFile) || cache.disabled() || cache.tooBig(f.stat.size)) return false;
-            await da.readBinary(rel);
-            return lifetime.active && cache.has(rel);
+            if (!lifetime.active || !(f instanceof TFile) || cache.tooBig(f.stat.size)) return Promise.resolve(false);
+            return da.materializeAsync(rel);
           },
         });
         if (patcher.patch()) this.fsModulePatcher = patcher;
