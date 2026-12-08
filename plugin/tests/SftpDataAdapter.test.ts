@@ -1860,6 +1860,7 @@ describe('SftpDataAdapter — the materialised cache and the config tree', () =>
         disabled: () => false,
         isMirroredCopy: () => false,
         forget: (rel: string) => { owned.delete(rel); },
+        evict: (rel: string) => { owned.delete(rel); },
         clear: () => { owned.clear(); },
         bytes: () => 0,
         size: () => owned.size,

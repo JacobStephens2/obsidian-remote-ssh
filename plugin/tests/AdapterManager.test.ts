@@ -315,6 +315,18 @@ describe('AdapterManager filesystem lifetime', () => {
     h.mgr.restore();
     expect(h.close).toHaveBeenCalledTimes(2);
   });
+
+  it('keeps a materialized note current after an adapter read', async () => {
+    const h = harness();
+    const abs = path.join(h.root, 'note.md');
+    expect(await h.mgr.patch()).toBe(true);
+    expect(await h.surface.promises.readFile(abs, 'utf8')).toBe('warm');
+
+    h.remote.stat.mockResolvedValue({ size: 5, mtime: 2000, isFile: true, isDirectory: false });
+    h.remote.readBinary.mockResolvedValue(Buffer.from('fresh'));
+    expect(await h.mgr.dataAdapter!.read('note.md')).toBe('fresh');
+    expect(await h.surface.promises.readFile(abs, 'utf8')).toBe('fresh');
+  });
 });
 
 it.each([true, false])('dismisses an obsolete settings conflict modal on transport abort (ancestor: %s)', async (hasAncestor) => {

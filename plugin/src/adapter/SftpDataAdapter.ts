@@ -1003,7 +1003,7 @@ export class SftpDataAdapter {
       try {
         const data = await client.readBinary(remote);
         checkConnected?.();
-        this.readCache.put(remote, data, s.mtime);
+        this.cacheRemoteBytes(normalizedPath, remote, data, s.mtime);
         return data;
       } finally {
         this.transferTracker?.end(txId);
@@ -1021,8 +1021,14 @@ export class SftpDataAdapter {
       logger.warn(`stat-after-read failed for "${remote}": ${errorMessage(e)}`);
     }
     checkConnected?.();
-    this.readCache.put(remote, data, mtime);
+    this.cacheRemoteBytes(normalizedPath, remote, data, mtime);
     return data;
+  }
+
+  private cacheRemoteBytes(path: string, remote: string, data: Buffer, mtime: number): void {
+    this.readCache.put(remote, data, mtime);
+    // The next direct fs request can materialise the new generation.
+    this.materializedCache?.evict(path);
   }
 
   /**
@@ -1184,7 +1190,7 @@ export class SftpDataAdapter {
       logger.warn(`stat-after-write failed for "${remote}": ${errorMessage(e)}`);
     }
     checkConnected?.();
-    this.readCache.put(remote, writtenData, mtime);
+    this.cacheRemoteBytes(normalizedPath, remote, writtenData, mtime);
     this.dirCache.invalidate(parent);
     return { committed: writtenData, mtime };
   }
