@@ -50,6 +50,42 @@ describe('interpretWatchEvent', () => {
       });
   });
 
+  it('drops paths that are not contained in the vault', () => {
+    const m = new PathMapper('host-a');
+    for (const p of [
+      '../evil.md',
+      'a/../../evil.md',
+      'a/../b.md',
+      '..\\evil.md',
+      'a\\..\\..\\evil.md',
+      '/etc/passwd',
+      'C:/evil.md',
+      'C:\\evil.md',
+      '.',
+      'a/./b.md',
+      'a\0b.md',
+      '',
+    ]) {
+      expect(interpretWatchEvent(p, m), p).toBeNull();
+      expect(interpretWatchEvent(p, null), p).toBeNull();
+    }
+  });
+
+  it('drops an escape hiding inside our own per-client subtree', () => {
+    const m = new PathMapper('host-a');
+    expect(interpretWatchEvent('.obsidian/user/host-a/../../evil.md', m)).toBeNull();
+  });
+
+  it('keeps names that merely contain dots', () => {
+    const m = new PathMapper('host-a');
+    expect(interpretWatchEvent('..foo/note.md', m)).toEqual({
+      vaultPath: '..foo/note.md', remotePath: '..foo/note.md',
+    });
+    expect(interpretWatchEvent('a..b.md', m)).toEqual({
+      vaultPath: 'a..b.md', remotePath: 'a..b.md',
+    });
+  });
+
   it('passes shared .obsidian content (hotkeys, plugins, …) through unchanged', () => {
     const m = new PathMapper('host-a');
     expect(interpretWatchEvent('.obsidian/hotkeys.json', m)).toEqual({

@@ -28,6 +28,18 @@ export function interpretWatchEvent(
   remotePath: string,
   pathMapper: PathMapper | null,
 ): WatchEventAction | null {
+  // The daemon is not trusted with the vault model: a path that is not
+  // contained in the vault (absolute, or carrying a `.` / `..` segment
+  // that resolves against something other than the vault root) must
+  // never be published as a TFile/TFolder. Checked on the raw path
+  // first, so an escape cannot hide behind the prefix classification
+  // below, and again on the translated vault path for our own subtree.
+  // `FsChangeListener` feeds both a rename's old and new paths through
+  // here, so a rename out of the vault is dropped the same way.
+  if (!isContainedVaultPath(remotePath)) {
+    return null;
+  }
+
   // Atomic-write tmp files (created by ServerDeployer's atomicWriteFile
   // in tmp+rename) generate their own create/write events. They never
   // belong to vault content, just drop them.
@@ -51,6 +63,7 @@ export function interpretWatchEvent(
     // Our own per-client subtree — translate back so Obsidian sees
     // the vault-canonical path (e.g. workspace.json under configDir).
     const vaultPath = pathMapper.toVault(remotePath);
+    if (!isContainedVaultPath(vaultPath)) return null;
     return { vaultPath, remotePath };
   }
 
@@ -63,6 +76,32 @@ export function interpretWatchEvent(
 
   // Ordinary vault content: same path on both sides.
   return { vaultPath: remotePath, remotePath };
+}
+
+/**
+ * True when `p` is a vault-relative path naming something inside the
+ * vault: not empty (that is the vault root itself, not an entry in
+ * it), not absolute in either POSIX or Windows-drive form, and with
+ * no empty, `.` or `..` segment. A real filename can never be `.` or
+ * `..`, so a dot segment is always a resolution step against some
+ * other root — including `a/../b`, whose model path would name a
+ * different file than the one later resolved on disk. Backslashes
+ * split segments too, because on Windows a `\` the daemon sent is a
+ * separator by the time the path reaches a local filesystem.
+ *
+ * Sibling: `ResourceBridge.isSafeVaultPath` guards paths served over
+ * the local HTTP bridge with the shared core of this rule (no NUL, no
+ * leading separator, no `..` segment). It deliberately tolerates the
+ * shapes this predicate rejects (`.`, empty segments, drive
+ * prefixes): it only gates a remote fetch, while a path admitted
+ * here becomes a vault-model path that later resolves on this
+ * device. Tighten the shared core in both places.
+ */
+function isContainedVaultPath(p: string): boolean {
+  if (p === '' || p.includes('\0') || p.startsWith('/') || p.startsWith('\\') || /^[A-Za-z]:/.test(p)) {
+    return false;
+  }
+  return p.split(/[\\/]/).every((seg) => seg !== '' && seg !== '.' && seg !== '..');
 }
 
 /**

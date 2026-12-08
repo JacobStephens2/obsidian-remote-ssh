@@ -22,6 +22,7 @@ function isThumbnailEligible(vaultPath: string): boolean {
   return THUMBNAIL_EXTENSIONS.has(vaultPath.slice(dot + 1).toLowerCase());
 }
 import { capturePhysicalFs, type PhysicalFs } from './PhysicalFs';
+import { containedShadowFile } from './shadowContainment';
 import * as nodePath from 'path';
 import { pathToFileURL } from 'url';
 import type { MaterializedCache } from './MaterializedCache';
@@ -223,10 +224,37 @@ export class SftpDataAdapter {
    * works for the file that was asked about. Files over the cache
    * limits are not fetched, and callers still get the joined path —
    * exactly what they got before, no worse.
+   *
+   * The joined path is handed out only when it stays inside the
+   * shadow vault, judged by the same {@link containedShadowFile}
+   * containment the materialised cache writes through: a plain
+   * `path.join` would resolve an absolute or `..` path (or one under
+   * a symlink planted in the vault) to a local file outside it, and
+   * the caller that then reads or writes the returned path would
+   * touch that file. A refused path resolves to the shadow root
+   * itself — this surface must still return a string, and the root
+   * is the one local path that is contained by construction. The
+   * vault root (`''` / `'/'`) is that same answer.
    */
   getFullPath(normalizedPath: string): string {
     this.materializeSync(normalizedPath);
-    return nodePath.join(this.shadowBasePath, normalizedPath);
+    if (normalizedPath === '' || normalizedPath === '/') return this.shadowBasePath;
+    const abs = this.containedLocalPath(normalizedPath);
+    if (!abs) {
+      logger.warn(`getFullPath: refusing to resolve "${normalizedPath}" outside the shadow vault`);
+      return this.shadowBasePath;
+    }
+    return abs;
+  }
+
+  /**
+   * Absolute path of a vault path on this device, or null when that
+   * resolution would leave the shadow vault. This is the single
+   * local-resolution rule for the adapter; the materialised cache is
+   * wired with the same function as its `absOf` in `AdapterManager`.
+   */
+  private containedLocalPath(normalizedPath: string): string | null {
+    return containedShadowFile(this.shadowBasePath, normalizedPath, this.physical);
   }
 
   /**
@@ -250,16 +278,19 @@ export class SftpDataAdapter {
   materializeSync(normalizedPath: string): boolean {
     const cache = this.materializedCache;
     if (!cache || cache.disabled()) return false;
+    // Resolve on this device only inside the shadow vault. Probing
+    // the plain join would answer "already local" for a file outside
+    // it — an existence oracle for the local disk, and a green light
+    // for a caller about to read that outside path as vault content.
+    const abs = this.containedLocalPath(normalizedPath);
     if (this.isConfigTree(normalizedPath)) {
       // Never ours (see isConfigTree); answer from the real disk only.
-      return Boolean(this.shadowBasePath)
-        && this.physical.existsSync(nodePath.join(this.shadowBasePath, normalizedPath));
+      return abs !== null && this.physical.existsSync(abs);
     }
     if (cache.has(normalizedPath)) return true;
     // Already real on disk — materialised earlier, or written by
     // somebody. One stat, no network.
-    if (this.shadowBasePath
-      && this.physical.existsSync(nodePath.join(this.shadowBasePath, normalizedPath))) {
+    if (abs !== null && this.physical.existsSync(abs)) {
       return true;
     }
 
@@ -1095,42 +1126,27 @@ export class SftpDataAdapter {
     // Containment must be checked on the RESOLVED path, not the raw string:
     // the prefix test above is a plain `startsWith`, so `.obsidian/x/../../../
     // evil` would sail past it and `join` would then resolve the `..` right
-    // out of the shadow root. `resolve` also collapses win32 backslashes,
-    // which would otherwise be a second way to smuggle a separator through.
-    // The vault path reaches us from Obsidian / other plugins — not trusted.
-    const root = nodePath.resolve(this.shadowBasePath);
-    const abs = nodePath.resolve(root, rel);
-    if (abs !== root && !abs.startsWith(root + nodePath.sep)) {
-      logger.warn(`writeThroughConfig: refusing to mirror outside the shadow root: "${rel}"`);
+    // out of the shadow root. The vault path reaches us from Obsidian /
+    // other plugins — not trusted. `containedLocalPath` is the same
+    // containment the materialised cache writes through, and it also
+    // refuses a symlink at the file itself and a symlinked ancestor
+    // whose real path leaves the vault. That first refusal is load-
+    // bearing here: `ShadowVaultBootstrap.installPlugin` symlinks
+    // remote-ssh's OWN main.js / manifest.json / styles.css in the
+    // shadow vault back to the SOURCE vault's real files, and
+    // `fs.writeFileSync` follows symlinks — mirroring one would
+    // overwrite the source vault's plugin install and brick it (#455).
+    // Skipping costs nothing: the remote write already succeeded, and
+    // for plugin CODE the local copy is owned by the pull/push binary
+    // round-trip (`PLUGIN_BINARY_FILES`), not by this cache.
+    const abs = this.containedLocalPath(rel);
+    if (!abs) {
+      logger.warn(`writeThroughConfig: refusing to mirror "${rel}" outside the shadow vault`);
       return;
     }
 
     try {
-      // NEVER write through a symlink. `ShadowVaultBootstrap.installPlugin`
-      // symlinks remote-ssh's OWN main.js / manifest.json / styles.css in the
-      // shadow vault back to the SOURCE vault's real files, and
-      // `fs.writeFileSync` follows symlinks — mirroring one would overwrite
-      // the source vault's plugin install and brick it. That is exactly the
-      // bug class #455 just fixed; do not reintroduce it here.
-      //
-      // Skipping costs nothing: the remote write already succeeded, and for
-      // plugin CODE the local copy is owned by the pull/push binary
-      // round-trip (`PLUGIN_BINARY_FILES`), not by this cache.
-      if (this.physical.lstatSync(abs, { throwIfNoEntry: false })?.isSymbolicLink()) {
-        logger.warn(`writeThroughConfig: "${rel}" is a symlink — not mirrored (would clobber its target)`);
-        return;
-      }
-      // Same hazard one level up: a symlinked ANCESTOR (e.g. a stale
-      // whole-dir plugin symlink from an older build) would redirect the
-      // write out of the shadow root even though `abs` looked contained.
-      const dir = nodePath.dirname(abs);
-      const realDir = this.physical.existsSync(dir) ? this.physical.realpathSync(dir) : null;
-      if (realDir && realDir !== root && !realDir.startsWith(root + nodePath.sep)) {
-        logger.warn(`writeThroughConfig: "${rel}" resolves outside the shadow root via a symlinked parent — not mirrored`);
-        return;
-      }
-
-      this.physical.mkdirSync(dir, { recursive: true });
+      this.physical.mkdirSync(nodePath.dirname(abs), { recursive: true });
       this.physical.writeFileSync(abs, data);
     } catch (e) {
       // The remote write already succeeded — the session is correct either

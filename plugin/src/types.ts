@@ -191,7 +191,7 @@ export interface PluginSettings {
    * Per-file ceiling for the same cache, in MB. Default 8 — big enough
    * for notes and ordinary attachments, small enough that one video
    * cannot evict everything else. Files above it are never materialised
-   * (`getFullPath` still returns the joined path, as before).
+   * (`getFullPath` still returns the path under the shadow root).
    */
   fsCacheMaxFileMB?: number;
   /**
