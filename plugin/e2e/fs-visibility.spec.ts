@@ -80,14 +80,9 @@ import { fileURLToPath } from 'node:url';
  *      fallback would leave the whole vehicle green while testing nothing.
  *  (b) A REAL PLUGIN — a loadable community plugin (`makeFakePlugin`) whose
  *      `onload()` runs the literal code from the issue. It is seeded ON THE
- *      REMOTE, so the connect-time community-plugins + plugin-binary pull
- *      (`src/main.ts:632-670`) stages it into the shadow vault; the shadow vault
- *      is then relaunched, because Obsidian only scans the plugins dir at
- *      startup. It is deliberately NOT seeded into the source scaffold vault:
- *      `ShadowVaultBootstrap` would snapshot it into
- *      `settings.pendingPluginSuggestions` and the shadow window would open a
- *      `PendingPluginsModal` that swallows Ctrl+P and hangs every later palette
- *      step.
+ *      REMOTE so the config pull stages its files and Obsidian discovers its
+ *      manifest at startup. The test enables it after connect, when the
+ *      write-back watcher can observe the write.
  *
  * The first test is a CONTROL — a write through the vault API — and must PASS.
  * It isolates the real defect from harness faults: if the control is red, the
@@ -237,6 +232,13 @@ test.beforeAll(async () => {
   await driveConnectFlow(obsidian.page);
   shadowVaultPath = await findShadowVaultPath(scaffold.vaultPath, 15_000);
   await obsidian.cleanup();
+
+  // The bootstrap uses the remote list to stage the plugin. Keep it disabled
+  // in the launcher's local list so the test can enable it after the shadow
+  // adapter has started watching the local vault.
+  const localEnabledList = localPathOf(COMMUNITY_PLUGINS_REL);
+  const localEnabledIds = parseIdList(fs.readFileSync(localEnabledList, 'utf-8'));
+  fs.writeFileSync(localEnabledList, JSON.stringify(localEnabledIds.filter(id => id !== FS_PLUGIN_ID)));
   obsidian = await launchObsidian(shadowVaultPath);
 
   // The adapter is only patched at layout-ready, AFTER the SSH connect. Every
@@ -630,18 +632,8 @@ test.describe('a plugin\'s view of the filesystem must be the REMOTE vault (#429
   });
 
   /**
-   * THE FIELD REPORT, AS A STANDING TEST — PREDICT FAIL.
-   *
-   * Vehicle (b): a genuine, loadable community plugin whose `onload()` runs the
-   * exact code from #429. Nothing is simulated — Obsidian's own plugin loader
-   * executes it, with its own `require('fs')`, against its own
-   * `this.app.vault.adapter`.
-   *
-   * Its binary was seeded on the remote in `beforeAll` and staged onto the
-   * shadow disk by the connect-time pull (`src/main.ts:664-670`); Obsidian only
-   * scans the plugins dir at startup, so the shadow vault is relaunched here to
-   * load it. This test runs LAST for that reason — it leaves behind a fresh
-   * window that no earlier test depends on.
+   * Enable a real community plugin once the shadow vault is connected. Its
+   * `onload()` writes through Node fs while the write-back watcher is active.
    */
   test('REAL-PLUGIN REPRODUCTION: a plugin\'s fs.writeFileSync in onload() reaches the remote', async () => {
     expect(
@@ -651,15 +643,6 @@ test.describe('a plugin\'s view of the filesystem must be the REMOTE vault (#429
       'test has no vehicle. That is a product/harness failure to FIX, not to skip.',
     ).toBe(true);
 
-    // Relaunch so Obsidian's startup scan picks the plugin up.
-    await obsidian.cleanup();
-    obsidian = await launchObsidian(shadowVaultPath);
-    await waitForShadowVaultLoaded(obsidian.page, logPathFor(shadowVaultPath), 30_000);
-
-    // `launchObsidian` flips restricted mode off, which loads everything listed
-    // in community-plugins.json. Belt and braces for builds where the
-    // freshly-pulled id has not yet made it into the enabled set: enable it
-    // explicitly, exactly as a user would from the Community plugins pane.
     await obsidian.page.evaluate(async (id) => {
       const plugins = (window as unknown as {
         app?: {
@@ -671,7 +654,7 @@ test.describe('a plugin\'s view of the filesystem must be the REMOTE vault (#429
         };
       }).app?.plugins;
       if (!plugins) throw new Error('app.plugins unavailable in the shadow window');
-      if (plugins.plugins?.[id]) return;
+      if (plugins.plugins?.[id]) throw new Error(`${id} was already enabled before the test`);
       if (plugins.enablePluginAndSave) await plugins.enablePluginAndSave(id);
       else if (plugins.enablePlugin) await plugins.enablePlugin(id);
       else throw new Error('app.plugins has no enablePlugin/enablePluginAndSave');
@@ -705,13 +688,8 @@ test.describe('a plugin\'s view of the filesystem must be the REMOTE vault (#429
     await expect
       .poll(() => remote.exists(REAL_PLUGIN_NOTE), {
         message:
-          `#429, verbatim: the ${FS_PLUGIN_ID} plugin ran fs.writeFileSync(path.join(` +
-          `this.app.vault.adapter.basePath, '${REAL_PLUGIN_NOTE}')) in onload(), the write ` +
-          `SUCCEEDED (it wrote ${probe!.wrote}), and the note is nowhere on the remote ` +
-          'vault. This is exactly what users report: "Claudian creates .md files in the ' +
-          'local folder instead of the remote vault". The fix belongs in the product — ' +
-          'mirror the note tree and watch it, or give basePath / getFullPath / getFilePath ' +
-          'an FS-backed view of the remote — never in this assertion.',
+          `${FS_PLUGIN_ID} wrote ${probe!.wrote} in onload() after the shadow vault ` +
+          'connected, but the write-back watcher never propagated it to the remote vault.',
         timeout: 30_000,
       })
       .toBe(true);

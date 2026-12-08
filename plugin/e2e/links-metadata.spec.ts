@@ -273,6 +273,9 @@ test.describe('wiki links, backlinks + metadata cache over a remote vault', () =
   });
 
   test('3 — the backlink appears on the target note', async () => {
+    // Open the target as a reader would before checking its backlinks.
+    await openNote(obsidian.page, B);
+
     // The MODEL assertion is the primary one: `getBacklinksForFile` is what the
     // backlinks pane, the graph and the outgoing-links pane all read. Asserting
     // the model (not the pane's DOM) keeps this immune to headless Obsidian's

@@ -135,6 +135,8 @@ const STAMP = Date.now().toString(36);
 const blobRel = (i: number): string => `${STAMP}-blob${i}.bin`;
 const BLOB_RELS = Array.from({ length: BLOB_COUNT }, (_, i) => blobRel(i));
 const TARGET_REL = `${STAMP}-target.md`;
+const EVICTION_TARGET_REL = `${STAMP}-eviction-target.txt`;
+const EVICTION_INITIAL = 'version one before eviction\n';
 const PAYLOAD_REL = `${STAMP}-payload.bin`;
 const LATE_REL = `${STAMP}-late.md`;
 const SFTP_TARGET_REL = `${STAMP}-sftp-target.md`;
@@ -146,7 +148,7 @@ const BLOB_SHA: string[] = BLOBS.map((b) => sha256(b));
 
 /** Every remote file this spec creates, for the afterAll sweep. */
 const created = new Set<string>([
-  ...BLOB_RELS, TARGET_REL, PAYLOAD_REL, LATE_REL, SFTP_TARGET_REL,
+  ...BLOB_RELS, TARGET_REL, EVICTION_TARGET_REL, PAYLOAD_REL, LATE_REL, SFTP_TARGET_REL,
 ]);
 
 let remote: RemoteVerifier;
@@ -178,6 +180,7 @@ test.beforeAll(async () => {
     await remote.writeBinaryFile(BLOB_RELS[i], BLOBS[i]);
   }
   await remote.writeFile(TARGET_REL, `# target ${STAMP}\n\ninitial\n`);
+  await remote.writeFile(EVICTION_TARGET_REL, EVICTION_INITIAL);
 });
 
 test.afterAll(async () => {
@@ -515,30 +518,32 @@ test.describe('ReadCache / DirCache under pressure (rpc transport)', () => {
   test('a file evicted then MODIFIED remotely does not serve a stale copy', async () => {
     test.setTimeout(LONG_TIMEOUT_MS);
 
-    const first = `# target ${STAMP}\n\nversion-one\n`;
-    await remote.writeFile(TARGET_REL, first);
+    // Obsidian can re-read Markdown for metadata indexing during the pressure
+    // pass. A plain-text fixture lets the test control when the target is used.
     await expect
-      .poll(() => adapterRead(obsidian.page, TARGET_REL), {
-        message: 'the adapter never saw the seeded content of the target note',
+      .poll(() => adapterRead(obsidian.page, EVICTION_TARGET_REL), {
+        message: 'the adapter never saw the seeded content of the eviction target',
         timeout: REFLECT_TIMEOUT_MS,
       })
-      .toBe(first);
+      .toBe(EVICTION_INITIAL);
+    const [initiallyCached] = await cachedFlags(obsidian.page, [EVICTION_TARGET_REL]);
+    expect(initiallyCached, 'the target must be cached before applying pressure').toBe(true);
 
-    // Push the 72 MiB working set through the cache again; the target note is now
+    // Push the 72 MiB working set through the cache again; the target is now
     // the least-recently-used entry and must be evicted.
     await readBinaryInPage(obsidian.page, BLOB_RELS);
-    const [stillCached] = await cachedFlags(obsidian.page, [TARGET_REL]);
+    const [stillCached] = await cachedFlags(obsidian.page, [EVICTION_TARGET_REL]);
     expect(
       stillCached,
-      'could not evict the target note even after reading 72 MiB through a 64 MiB ' +
+      'could not evict the target even after reading 72 MiB through a 64 MiB ' +
       'cache — the rest of this test would prove nothing',
     ).toBe(false);
 
-    const second = `# target ${STAMP}\n\nversion-TWO-after-eviction\n`;
-    await remote.writeFile(TARGET_REL, second);
+    const second = 'version two after eviction\n';
+    await remote.writeFile(EVICTION_TARGET_REL, second);
 
     await expect
-      .poll(() => adapterRead(obsidian.page, TARGET_REL), {
+      .poll(() => adapterRead(obsidian.page, EVICTION_TARGET_REL), {
         message:
           'after eviction + a remote modification the adapter served a STALE copy. ' +
           'An evicted entry has no cached bytes to serve, so the read must have gone ' +
