@@ -8,4 +8,4 @@ and post a Markdown comment on the PR.
 `baseline.ndjson` is rewritten by every push to `main` (or by a
 nightly cron) — do not commit changes here directly.
 
-Last updated from `b251b9859f73cacfc2b91f8eb249933668c2eeb1`.
+Last updated from `033a03042b76a31144811ef8ef830092588e44ab`.
