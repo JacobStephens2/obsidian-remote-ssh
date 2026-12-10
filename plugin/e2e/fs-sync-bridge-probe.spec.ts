@@ -43,6 +43,9 @@ import { logPathFor } from './helpers/log-oracle';
  *   6. adapter read latency         — what a sync remote read would freeze the
  *                                     UI for, in milliseconds
  *
+ * The ResourceBridge serves requests on this same event loop, so a synchronous
+ * request to it would hang the renderer. The images spec tests it asynchronously.
+ *
  * Read the JSON it prints in CI, then pick the design.
  */
 
@@ -176,40 +179,6 @@ test.describe('capability probe: can Node fs be routed to the remote daemon? (#4
         };
       }
 
-      // ── 7. synchronous XHR against the ResourceBridge ─────────────────────
-      // This is the vehicle the shipped `getFullPath` / `getFilePath`
-      // materialisation actually uses, so it is the one probe whose answer is
-      // already load-bearing. Chromium deprecates main-thread synchronous XHR
-      // but still permits it; if Obsidian's build does not, on-demand
-      // materialisation silently degrades to "return the path, no file" — and
-      // we want to learn that from CI, not from a user.
-      //
-      // The URL carries the bridge's session token, so only its scheme is
-      // reported; the token must never reach a CI log.
-      const bridgeUrl = (window as unknown as {
-        app?: { vault?: { adapter?: { getResourcePath?: (p: string) => string } } };
-      }).app?.vault?.adapter?.getResourcePath?.('remote_demo1.md') ?? null;
-      out.bridgeUrlScheme = bridgeUrl === null ? null : bridgeUrl.slice(0, bridgeUrl.indexOf(':'));
-      if (bridgeUrl && bridgeUrl.startsWith('http')) {
-        try {
-          const t0 = performance.now();
-          const xhr = new XMLHttpRequest();
-          xhr.open('GET', bridgeUrl, false);          // false = synchronous
-          xhr.overrideMimeType('text/plain; charset=x-user-defined');
-          xhr.send();
-          out.syncXhr = {
-            allowed: true,
-            status: xhr.status,
-            bytes: xhr.responseText.length,
-            ms: Math.round(performance.now() - t0),
-          };
-        } catch (e) {
-          out.syncXhr = { allowed: false, error: String(e) };
-        }
-      } else {
-        out.syncXhr = { allowed: false, error: `no http bridge URL (got ${String(bridgeUrl)})` };
-      }
-
       return out;
     });
 
@@ -232,17 +201,5 @@ test.describe('capability probe: can Node fs be routed to the remote daemon? (#4
       'patching the fs module object must be observable through a fresh require()',
     ).toBe(true);
     expect(report.hasChildProcess, 'child_process is the fallback sync bridge').toBe(true);
-    // `syncXhr` is measured but deliberately NOT asserted, and the reason is
-    // the finding this probe exists to record: a synchronous XHR to the
-    // ResourceBridge CANNOT work, because the bridge's HTTP server runs on
-    // this very event loop. Blocking the renderer to wait for it blocks the
-    // thread that would accept the connection — a self-deadlock that stalls
-    // until the request times out. A revision of `getFullPath` shipped
-    // exactly that and hung connect for minutes. Synchronous materialisation
-    // is now limited to bytes already in the read cache; on-demand fetching
-    // lives on the async path.
-    //
-    // The measurement stays because the numbers are the evidence any future
-    // "just do it synchronously" idea has to answer for.
   });
 });

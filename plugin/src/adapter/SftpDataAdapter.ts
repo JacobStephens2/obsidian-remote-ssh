@@ -196,10 +196,9 @@ export class SftpDataAdapter {
    *
    * The disk cache must never take ownership of that tree, and the
    * reason is a bug this guard exists to prevent: `pullPluginBinaries`
-   * fetches `<configDir>/plugins/<id>/main.js` THROUGH this adapter, so
-   * the read-through below would file it in the cache ledger — and the
-   * ledger deletes what it owns on eviction and on disconnect. The next
-   * launch would then find the plugin gone and silently not load it.
+   * fetches `<configDir>/plugins/<id>/main.js` through this adapter, but
+   * the ledger deletes what it owns on eviction and on disconnect. If
+   * the cache took ownership, the next launch could lose the plugin.
    *
    * `<configDir>/**` already has an owner: `writeThroughConfig` on the
    * way out, the bootstrap's pull/push on the way in. Both keep real
@@ -212,10 +211,14 @@ export class SftpDataAdapter {
     return rel === dir || rel.startsWith(`${dir}/`);
   }
 
-  /** Read-through into the disk cache, minus the tree it must not own. */
-  private cacheOnRead(normalizedPath: string, buf: Buffer): void {
-    if (this.isConfigTree(normalizedPath)) return;
-    this.materializedCache?.put(normalizedPath, buf);
+  /** Fetch for a direct Node fs read that needs a physical file. */
+  async materializeAsync(normalizedPath: string): Promise<boolean> {
+    const cache = this.materializedCache;
+    if (!cache || cache.disabled() || this.isConfigTree(normalizedPath)) return false;
+    if (cache.has(normalizedPath)) return true;
+    const bytes = await this.readBuffer(normalizedPath);
+    // Restore detaches this cache. An in-flight read can finish after it.
+    return this.materializedCache === cache && (cache.has(normalizedPath) || cache.put(normalizedPath, bytes));
   }
 
   /**
@@ -281,7 +284,7 @@ export class SftpDataAdapter {
     //
     // So the synchronous surface serves what is already here, and
     // on-demand fetching lives on the async path (`fs.promises.*`,
-    // which can simply await `readBinary`).
+    // which can await `materializeAsync`).
     const cached = this.readCache.peek(this.toRemote(normalizedPath));
     if (cached) {
       return cache.put(normalizedPath, cached.data);
@@ -516,7 +519,6 @@ export class SftpDataAdapter {
   private async readText(normalizedPath: string, checkConnected?: () => void): Promise<string> {
     const buf = await this.readBuffer(normalizedPath, checkConnected);
     checkConnected?.();
-    this.cacheOnRead(normalizedPath, buf);
     const text = buf.toString('utf8');
     // Snapshot the just-read content so a subsequent conflicting write
     // can show the user a real ancestor pane in the 3-way modal.
@@ -529,7 +531,6 @@ export class SftpDataAdapter {
 
   async readBinary(normalizedPath: string): Promise<ArrayBuffer> {
     const buf = await this.readBuffer(normalizedPath);
-    this.cacheOnRead(normalizedPath, buf);
     // Copy into a fresh ArrayBuffer so callers can't accidentally mutate
     // the cached Buffer's underlying memory through the returned view.
     const ab = new ArrayBuffer(buf.byteLength);
@@ -1004,7 +1005,7 @@ export class SftpDataAdapter {
       try {
         const data = await client.readBinary(remote);
         checkConnected?.();
-        this.readCache.put(remote, data, s.mtime);
+        this.cacheRemoteBytes(normalizedPath, remote, data, s.mtime);
         return data;
       } finally {
         this.transferTracker?.end(txId);
@@ -1022,8 +1023,14 @@ export class SftpDataAdapter {
       logger.warn(`stat-after-read failed for "${remote}": ${errorMessage(e)}`);
     }
     checkConnected?.();
-    this.readCache.put(remote, data, mtime);
+    this.cacheRemoteBytes(normalizedPath, remote, data, mtime);
     return data;
+  }
+
+  private cacheRemoteBytes(path: string, remote: string, data: Buffer, mtime: number): void {
+    this.readCache.put(remote, data, mtime);
+    // The next direct fs request can materialise the new generation.
+    this.materializedCache?.evict(path);
   }
 
   /**
@@ -1185,7 +1192,7 @@ export class SftpDataAdapter {
       logger.warn(`stat-after-write failed for "${remote}": ${errorMessage(e)}`);
     }
     checkConnected?.();
-    this.readCache.put(remote, writtenData, mtime);
+    this.cacheRemoteBytes(normalizedPath, remote, writtenData, mtime);
     this.dirCache.invalidate(parent);
     return { committed: writtenData, mtime };
   }

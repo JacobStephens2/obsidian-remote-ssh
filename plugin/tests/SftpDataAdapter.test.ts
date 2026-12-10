@@ -1860,6 +1860,7 @@ describe('SftpDataAdapter — the materialised cache and the config tree', () =>
         disabled: () => false,
         isMirroredCopy: () => false,
         forget: (rel: string) => { owned.delete(rel); },
+        evict: (rel: string) => { owned.delete(rel); },
         clear: () => { owned.clear(); },
         bytes: () => 0,
         size: () => owned.size,
@@ -1868,7 +1869,7 @@ describe('SftpDataAdapter — the materialised cache and the config tree', () =>
     };
   };
 
-  it('does not file a config-tree read in the cache ledger', async () => {
+  it('keeps config files out of the cache even when explicitly requested', async () => {
     const fake = makeFakeClient({
       files: {
         '/srv/vault/.obsidian/plugins/some-plugin/main.js': { data: Buffer.from('module.exports={}'), mtime: 1 },
@@ -1885,13 +1886,14 @@ describe('SftpDataAdapter — the materialised cache and the config tree', () =>
     adapter.setMaterializedCache(cache as never);
 
     await adapter.read('.obsidian/plugins/some-plugin/main.js');
+    expect(await adapter.materializeAsync('.obsidian/plugins/some-plugin/main.js')).toBe(false);
     expect(
       [...owned],
       'a plugin binary entered the cache ledger — eviction or disconnect would delete it',
     ).toEqual([]);
 
-    await adapter.read('note.md');
-    expect([...owned], 'an ordinary note should still be cached').toEqual(['note.md']);
+    expect(await adapter.materializeAsync('note.md')).toBe(true);
+    expect([...owned]).toEqual(['note.md']);
   });
 
   it('materializeSync refuses config paths outright', () => {

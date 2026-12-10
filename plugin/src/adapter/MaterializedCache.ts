@@ -31,15 +31,15 @@ export interface MaterializedCacheDeps {
 }
 
 /**
- * The bounded, on-demand disk cache behind `getFullPath` / `getFilePath`.
+ * The bounded disk cache for direct filesystem reads and paths.
  *
  * ## The rule this encodes
  *
  * The remote vault is NOT cloned. The note tree stays virtual: a file
- * exists on the shadow disk only because something asked for a real
- * path to it (or read it through the vault API), and only while it fits
- * in the configured budget. Nothing is pre-fetched, and a file over the
- * budget is never fetched at all — not fetched and then discarded.
+ * is materialised when a caller requests a physical path or reads through
+ * Node fs. Ordinary vault API reads stay in memory so Obsidian's watcher
+ * does not rediscover virtual notes as local files. Disk copies remain
+ * subject to the configured budget and ownership checks below.
  *
  * ## Why eviction has to be careful
  *
@@ -167,7 +167,7 @@ export class MaterializedCache {
    * put there themselves is left behind on the disk.
    */
   clear(): void {
-    for (const rel of [...this.entries.keys()]) this.evictOne(rel);
+    for (const rel of [...this.entries.keys()]) this.evict(rel);
     this.entries.clear();
     this.total = 0;
   }
@@ -180,7 +180,7 @@ export class MaterializedCache {
   private evictDownToBudget(): void {
     for (const rel of [...this.entries.keys()]) {
       if (this.total <= this.deps.budgetBytes) return;
-      this.evictOne(rel);
+      this.evict(rel);
     }
   }
 
@@ -188,7 +188,7 @@ export class MaterializedCache {
    * Remove one entry. Deletes the file only when it still matches what
    * we wrote — a modified copy is abandoned to the watcher instead.
    */
-  private evictOne(rel: string): void {
+  evict(rel: string): void {
     const known = this.entries.get(rel);
     if (!known) return;
     const abs = this.deps.absOf(rel);

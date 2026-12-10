@@ -501,7 +501,7 @@ describe('AdapterManager filesystem lifetime', () => {
     await vi.advanceTimersByTimeAsync(800);
     expect(h.remote.writeBinary).not.toHaveBeenCalled();
     expect(h.remote.readBinary).not.toHaveBeenCalled();
-    await h.mgr.dataAdapter!.read('note.md');
+    await h.surface.promises.readFile(path.join(h.root, 'note.md'), 'utf8');
     h.events[0]('change', 'note.md');
     await vi.advanceTimersByTimeAsync(800);
     expect(h.remote.writeBinary).not.toHaveBeenCalled();
@@ -624,16 +624,16 @@ describe('AdapterManager filesystem lifetime', () => {
     const absoluteVictim = path.join(os.tmpdir(), `abs-${outsideName}`);
     cleanup.push(() => fs.rmSync(absoluteVictim, { force: true }));
 
-    await h.mgr.dataAdapter!.read(`../${outsideName}`);
-    await h.mgr.dataAdapter!.read(`notes/../../${outsideName}`);
-    await h.mgr.dataAdapter!.read(absoluteVictim);
+    await h.mgr.dataAdapter!.materializeAsync(`../${outsideName}`);
+    await h.mgr.dataAdapter!.materializeAsync(`notes/../../${outsideName}`);
+    await h.mgr.dataAdapter!.materializeAsync(absoluteVictim);
 
     expect(fs.existsSync(victim), 'a .. path was materialised outside the shadow vault').toBe(false);
     expect(fs.existsSync(absoluteVictim), 'an absolute path was materialised outside the shadow vault').toBe(false);
-    await h.mgr.dataAdapter!.read('notes/nested.md');
+    await h.mgr.dataAdapter!.materializeAsync('notes/nested.md');
     expect(fs.readFileSync(path.join(h.root, 'notes', 'nested.md'), 'utf8')).toBe('warm');
     // `..` that never leaves the vault is still this vault.
-    await h.mgr.dataAdapter!.read('notes/../inside.md');
+    await h.mgr.dataAdapter!.materializeAsync('notes/../inside.md');
     expect(fs.readFileSync(path.join(h.root, 'inside.md'), 'utf8')).toBe('warm');
   });
 
@@ -647,8 +647,8 @@ describe('AdapterManager filesystem lifetime', () => {
     fs.symlinkSync(outsideFile, path.join(h.root, 'escape-link.md'));
     fs.symlinkSync(outside, path.join(h.root, 'linked'));
 
-    await h.mgr.dataAdapter!.read('escape-link.md');
-    await h.mgr.dataAdapter!.read('linked/pwned.md');
+    await h.mgr.dataAdapter!.materializeAsync('escape-link.md');
+    await h.mgr.dataAdapter!.materializeAsync('linked/pwned.md');
 
     expect(fs.readFileSync(outsideFile, 'utf8'), 'writeFile followed a symlink out of the vault').toBe('keep');
     expect(fs.lstatSync(path.join(h.root, 'escape-link.md')).isSymbolicLink()).toBe(true);
@@ -665,7 +665,9 @@ describe('AdapterManager filesystem lifetime', () => {
     expect(fs.existsSync(path.join(h.root, 'note.md'))).toBe(false);
     expect(h.remote.readBinary).not.toHaveBeenCalled();
     await h.mgr.dataAdapter!.read('note.md');
-    fs.rmSync(path.join(h.root, 'note.md'));
+    expect(fs.existsSync(path.join(h.root, 'note.md'))).toBe(false);
+    await h.mgr.dataAdapter!.readBinary('note.md');
+    expect(fs.existsSync(path.join(h.root, 'note.md'))).toBe(false);
     expect(h.surface.readFileSync(path.join(h.root, 'note.md'), 'utf8')).toBe('warm');
     expect(fs.readFileSync(path.join(h.root, 'note.md'), 'utf8')).toBe('warm');
     h.mgr.restore();
@@ -679,6 +681,18 @@ describe('AdapterManager filesystem lifetime', () => {
     expect(await h.surface.promises.readFile(path.join(h.root, 'note.md'), 'utf8')).toBe('warm');
     h.mgr.restore();
     expect(h.close).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a materialized note current after an adapter read', async () => {
+    const h = harness();
+    const abs = path.join(h.root, 'note.md');
+    expect(await h.mgr.patch()).toBe(true);
+    expect(await h.surface.promises.readFile(abs, 'utf8')).toBe('warm');
+
+    h.remote.stat.mockResolvedValue({ size: 5, mtime: 2000, isFile: true, isDirectory: false });
+    h.remote.readBinary.mockResolvedValue(Buffer.from('fresh'));
+    expect(await h.mgr.dataAdapter!.read('note.md')).toBe('fresh');
+    expect(await h.surface.promises.readFile(abs, 'utf8')).toBe('fresh');
   });
 });
 

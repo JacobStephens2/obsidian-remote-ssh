@@ -134,12 +134,13 @@ Things that aren't a specific plugin but trip plugins in general:
   `undefined`. The vault tree there is **virtual** — served from the
   remote, not mirrored to disk (only `.obsidian/` lives there) — so the
   two directions are **not** symmetric:
-  - **Writes propagate.** A file written under `basePath` with Node
+  - **Writes propagate after connect.** A file written under `basePath` with Node
     `fs` — by a plugin, or by a subprocess it spawned — is picked up by
     a filesystem watcher and pushed to the remote vault through the
     same adapter the vault API uses, then registered in `vault.fileMap`
-    (#429). It goes through the normal mtime precondition, so a
-    simultaneous remote edit raises the usual conflict prompt. The
+    (#429). The watcher observes writes from the time it starts. Writes use
+    the normal mtime precondition, so a simultaneous remote edit raises the
+    usual conflict prompt. The
     config tree (`.obsidian/**`), `.trash`, VCS/dependency dirs and
     editor temp files are excluded; a file over the write-back size
     limit (Settings → Advanced, 32 MB default) is reported rather than
@@ -158,8 +159,9 @@ Things that aren't a specific plugin but trip plugins in general:
     - `fs.promises.readFile` fetches the file on demand — that read *is*
       the request.
     - `fs.readFileSync`, and the paths from `getFullPath` /
-      `getFilePath`, resolve only for a file whose bytes are already
-      here: one opened or written this session, or already materialised.
+      `getFilePath`, use a file already on disk or materialise it from
+      bytes still in the in-memory read cache. Ordinary vault API reads
+      populate the in-memory cache without creating a physical copy.
       **A synchronous call cannot fetch from the remote**, and the
       tempting shortcut is a trap: the localhost bridge that serves
       vault content runs on the same event loop as the plugin code, so
