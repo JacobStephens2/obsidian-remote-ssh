@@ -45,6 +45,7 @@ function promptConflict<T>(modal: { prompt(): Promise<T>; close(): void }, signa
 interface AdapterPatch {
   active: boolean;
   installation?: Promise<boolean>;
+  watchReady?: Promise<void>;
 }
 
 /**
@@ -136,16 +137,16 @@ export class AdapterManager {
     reconnect.transport = transport;
     if (this._dataAdapter) {
       this._dataAdapter.swapClient(transport.client, transport.remoteBasePath);
-    } else if (transport.rpcConnection) {
-      // A patch opening resources installs on this transport. Wait for it
-      // so recovery also waits for its best-effort watch acquisition. Yield
-      // before choosing the patch so one starting in this turn can join.
-      await Promise.resolve();
-      if (this.reconnect !== reconnect) return;
-      const installation = this.lifetime?.installation;
-      if (installation) await installation.catch(() => false);
+      return this.bindWatch(transport);
     }
-    if (this.reconnect === reconnect) return this.bindWatch(transport);
+    if (!transport.rpcConnection) return;
+    // Let a patch starting in this turn join the handoff. The patch owns
+    // its watch attempt, even if acquisition fails before installation returns.
+    await Promise.resolve();
+    if (this.reconnect !== reconnect) return;
+    const lifetime = this.lifetime;
+    const installed = await lifetime?.installation?.catch(() => false);
+    if (installed && this.reconnect === reconnect) await lifetime?.watchReady;
   }
 
   finishReconnect(run: object): boolean {
@@ -183,7 +184,7 @@ export class AdapterManager {
     }
   }
 
-  private async install(lifetime: { active: boolean }): Promise<boolean> {
+  private async install(lifetime: AdapterPatch): Promise<boolean> {
     if (!this.conn.activeRemoteBasePath) {
       logger.warn('AdapterManager.patch: no active remote base path');
       return false;
@@ -369,7 +370,7 @@ export class AdapterManager {
         shadowBasePath, configDir, settings, ignoreDirs, physical, lifetime);
     }
 
-    if (!reconnect || reconnect.transport) void this.bindWatch(transport);
+    if (!reconnect || reconnect.transport) lifetime.watchReady = this.bindWatch(transport);
 
     return true;
   }

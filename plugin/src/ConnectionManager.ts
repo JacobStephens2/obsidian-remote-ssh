@@ -87,11 +87,13 @@ export class ConnectionManager {
     effectivePath: string,
     isCurrent: () => boolean = () => true,
   ): Promise<void> {
+    if (!isCurrent()) return;
     // Prefer a locally-staged binary (dev builds); otherwise download +
     // cache the right per-arch binary from the GitHub release (the path
     // community-store installs take, since the package can't ship it).
     const localBinaryPath =
       this.deps.locateDaemonBinary() ?? (await this.deps.ensureDaemonBinary(this.client));
+    if (!isCurrent()) return;
     if (!localBinaryPath) {
       throw new DaemonUnavailableError(
         'daemon binary unavailable: the remote arch is unsupported or the download was declined.',
@@ -103,6 +105,7 @@ export class ConnectionManager {
     const remoteTokenPath  = profile.rpcTokenPath?.trim()  || '.obsidian-remote/token';
 
     const home = await this.client.getRemoteHome();
+    if (!isCurrent()) return;
     const absSocketPath = resolveRemotePath(remoteSocketPath, home);
     const absTokenPath  = resolveRemotePath(remoteTokenPath,  home);
 
@@ -156,13 +159,19 @@ export class ConnectionManager {
 
     logger.info(`startRpcSession: deploying daemon to serve ${absVaultRoot}`);
     const deployer = new ServerDeployer(this.client);
-    const deploy = await deployer.deploy({
-      localBinaryPath,
-      remoteBinaryPath,
-      remoteVaultRoot: absVaultRoot,
-      remoteSocketPath,
-      remoteTokenPath,
-    });
+    let deploy;
+    try {
+      deploy = await deployer.deploy({
+        localBinaryPath,
+        remoteBinaryPath,
+        remoteVaultRoot: absVaultRoot,
+        remoteSocketPath,
+        remoteTokenPath,
+      }, isCurrent);
+    } catch (e) {
+      if (isCurrent()) throw e;
+      return;
+    }
     if (!isCurrent()) return;
     this.daemonDeployer = deployer;
     logger.info(`startRpcSession: daemon up; token len=${deploy.token.length}`);

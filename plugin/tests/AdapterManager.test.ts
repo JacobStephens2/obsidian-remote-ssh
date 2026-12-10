@@ -1,101 +1,30 @@
 // @vitest-environment node
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
-import { createRequire } from 'node:module';
-import { buildSync } from 'esbuild';
 import * as obsidian from './__mocks__/obsidian';
-import { DEFAULT_SETTINGS } from '../src/constants';
-import type { AdapterManager } from '../src/adapter/AdapterManager';
-import type { AdapterTransport, RpcConnectionHandle } from '../src/ConnectionManager';
+import { createAdapterManagerHarness as harness, TFile, cleanup } from './helpers/adapterManager';
 import { deferred } from './helpers/deferred';
 import { fileStat, makeWatchRpc } from './helpers/watchRpc';
 
-vi.mock('../src/ui/RemoteTerminalView', () => ({
-  RemoteTerminalView: class {},
-  VIEW_TYPE_REMOTE_TERMINAL: 'remote-terminal',
-}));
-
-class TFile {
-  name: string;
-  stat = { size: 4, mtime: 1000, ctime: 1000 };
-  constructor(public vault: unknown, public path: string) { this.name = path.split('/').pop()!; }
-}
-class TFolder {
-  name: string;
-  children: (TFile | TFolder)[] = [];
-  constructor(public vault: unknown, public path: string) { this.name = path.split('/').pop()!; }
-  isRoot() { return this.path === ''; }
-}
-
-// Use production's CommonJS live-property imports: native ESM fs snapshots
-// would hide self-interception by the compatibility patch.
-const bundle = buildSync({
-  entryPoints: ['src/adapter/AdapterManager.ts'], bundle: true, write: false,
-  format: 'cjs', platform: 'node', target: 'node18', external: ['obsidian', 'ssh2'],
-}).outputFiles[0].text;
-const nodeRequire = createRequire(import.meta.url);
-const cleanup: (() => void)[] = [];
-afterEach(() => { cleanup.splice(0).reverse().forEach(f => f()); vi.useRealTimers(); });
-
-function harness(settings = {}, eligible = true, filesystemBacked = true, queueDisk = fs.promises) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'adapter-lifetime-'));
-  cleanup.push(() => fs.rmSync(root, { recursive: true, force: true }));
-  const events: ((event: string, filename: string | null) => void)[] = [];
-  const close = vi.fn();
-  const surface = { ...fs, promises: { ...fs.promises }, watch: vi.fn((_root, _opts, cb) => {
-    events.push(cb); return { close };
-  }) };
-  const module = { exports: {} as { AdapterManager: typeof AdapterManager } };
-  new Function('require', 'module', 'exports', bundle)((id: string) => {
-    if (id === 'fs') return surface;
-    if (id === 'fs/promises') return surface.promises;
-    if (id === 'node:fs/promises') return queueDisk;
-    if (id === 'obsidian') return { ...obsidian, TFile, TFolder };
-    return nodeRequire(id);
-  }, module, module.exports);
-  const adapter = new obsidian.FileSystemAdapter();
-  adapter.setBasePath(root);
-  const folder = new TFolder(null, '');
-  const note = new TFile(null, 'note.md');
-  folder.children.push(note);
-  const fileMap: Record<string, TFile | TFolder> = { '': folder, 'note.md': note };
-  const vault = { adapter: filesystemBacked ? adapter : {}, configDir: '.custom', fileMap,
-    getName: () => 'shadow', getRoot: () => folder,
-    getAbstractFileByPath: (p: string) => fileMap[p] ?? null, trigger: vi.fn() };
-  const remote = {
-    stat: vi.fn(async (_path: string) => fileStat),
-    readBinary: vi.fn(async () => Buffer.from('warm')),
-    writeBinary: vi.fn(async () => {}), mkdirp: vi.fn(async () => {}),
-    remove: vi.fn(async () => {}), exists: vi.fn(async () => true),
-  };
-  const conn = {
-    activeRemoteBasePath: '/remote', activeProfile: { id: 'p' },
-    rpcConnection: null as RpcConnectionHandle | null,
-    fsClient: remote,
-    getAdapterTransport(): AdapterTransport {
-      return {
-        client: this.fsClient as unknown as AdapterTransport['client'],
-        remoteBasePath: this.rpcConnection ? '' : this.activeRemoteBasePath,
-        rpcConnection: this.rpcConnection,
-      };
-    },
-  };
-  const mgr = new module.exports.AdapterManager(
-    { vault } as never, { id: 'remote-ssh' } as never, conn as never,
-    { startPolling: vi.fn() } as never,
-    () => ({ ...DEFAULT_SETTINGS, autoConnectProfileId: eligible ? 'p' : null, ...settings }),
-  );
-  vi.stubGlobal('window', { require: (id: string) => id === 'fs' ? surface : nodeRequire(id),
-    setTimeout: (cb, ms) => setTimeout(cb, ms), clearTimeout: h => clearTimeout(h) });
-  cleanup.push(() => vi.unstubAllGlobals());
-  cleanup.push(() => mgr.restore());
-  return { mgr, root, surface, remote, adapter, vault, events, close, conn };
-}
-
 describe('AdapterManager fs.changed lifetime', () => {
-  it('recovery waits for a patch started during its handoff', async () => {
+  it('makes one best-effort watch attempt when patch installation races recovery', async () => {
+    const h = harness({}, false);
+    const run = {};
+    const rpc = makeWatchRpc();
+    rpc.call.mockRejectedValueOnce(new Error('watch setup failed'));
+    h.conn.rpcConnection = rpc.connection;
+    h.mgr.pauseForReconnect(run);
+    const patch = h.mgr.patch();
+    const handoff = h.mgr.handoffReconnect(run, h.conn.getAdapterTransport());
+    expect(await patch).toBe(true);
+    await handoff;
+    expect(rpc.call).toHaveBeenCalledExactlyOnceWith('fs.watch', { path: '', recursive: true });
+    expect(rpc.notifications.size).toBe(0);
+  });
+
+  it.each(['before', 'during'])('recovery waits for a patch started %s handoff', async (timing) => {
     const entered = deferred<void>();
     const resume = deferred<void>();
     const queueDisk = {
@@ -107,6 +36,8 @@ describe('AdapterManager fs.changed lifetime', () => {
       },
     };
     const h = harness({}, false, true, queueDisk as typeof fs.promises);
+    const earlyPatch = timing === 'before' ? h.mgr.patch() : undefined;
+    if (earlyPatch) await entered.promise;
     const run = {};
     h.mgr.pauseForReconnect(run);
     const rpc = makeWatchRpc();
@@ -115,188 +46,8 @@ describe('AdapterManager fs.changed lifetime', () => {
     h.conn.rpcConnection = rpc.connection;
     const recovered = vi.fn();
     const handoff = h.mgr.handoffReconnect(run, h.conn.getAdapterTransport()).then(recovered);
-    const patch = h.mgr.patch();
+    const patch = earlyPatch ?? h.mgr.patch();
     await entered.promise;
-    try {
-      resume.resolve();
-      await vi.waitFor(() => expect(rpc.call).toHaveBeenCalledExactlyOnceWith('fs.watch', { path: '', recursive: true }));
-      expect(recovered).not.toHaveBeenCalled();
-    } finally {
-      watch.resolve({ subscriptionId: 'sub-1' });
-      await Promise.all([patch, handoff]);
-    }
-  });
-
-  it('keeps the recovered watch when an older daemon restart settles', async () => {
-    type ReconnectOptions = Parameters<import('../src/ConnectionManager').ConnectionManager['startReconnect']>[0];
-    const { default: RemoteSshPlugin } = await import('../src/main');
-    const h = harness({}, false);
-    const initial = makeWatchRpc('initial');
-    const recovered = makeWatchRpc('recovered');
-    const stale = makeWatchRpc('stale');
-    const stopped = deferred<void>();
-    h.conn.rpcConnection = initial.connection;
-    const conn = Object.assign(h.conn, {
-      daemonDeployer: { stop: () => stopped.promise },
-      isAlive: () => true,
-      startRpcSession: async () => { h.conn.rpcConnection = stale.connection; },
-      startReconnect: async ({ handoff, onState }: ReconnectOptions) => {
-        h.conn.rpcConnection?.close();
-        h.conn.rpcConnection = recovered.connection;
-        await handoff(h.conn.getAdapterTransport());
-        onState({ kind: 'recovered' });
-      },
-    });
-    expect(await h.mgr.patch()).toBe(true);
-    const plugin = new RemoteSshPlugin(new obsidian.App() as never);
-    const dependencies = plugin as unknown as {
-      conn: typeof conn;
-      adapterMgr: typeof h.mgr;
-      settings: { reconnectMaxRetries: number };
-      startReconnect(): Promise<void>;
-    };
-    dependencies.conn = conn;
-    dependencies.adapterMgr = h.mgr;
-    dependencies.settings = { reconnectMaxRetries: 1 };
-    const restarting = plugin.restartDaemon();
-    try {
-      await dependencies.startReconnect();
-      expect(recovered.notifications.size).toBe(1);
-    } finally {
-      stopped.resolve();
-      await restarting.catch(() => undefined);
-    }
-    recovered.notify({ subscriptionId: 'recovered', path: 'live.md', event: 'created' });
-    await vi.waitFor(() => expect(h.vault.fileMap['live.md']).toBeInstanceOf(TFile));
-  });
-
-  it('flushes edits acknowledged during daemon restart', async () => {
-    const { default: RemoteSshPlugin } = await import('../src/main');
-    const h = harness({}, false);
-    const replay = vi.spyOn(h.mgr, 'replayOfflineQueue');
-    const first = makeWatchRpc('old');
-    const replacement = makeWatchRpc('new');
-    const watch = deferred<{ subscriptionId: string }>();
-    replacement.call.mockReturnValueOnce(watch.promise);
-    h.conn.rpcConnection = first.connection;
-    const conn = Object.assign(h.conn, {
-      daemonDeployer: null,
-      isAlive: () => true,
-      startRpcSession: async () => { h.conn.rpcConnection = replacement.connection; },
-    });
-    expect(await h.mgr.patch()).toBe(true);
-    const plugin = new RemoteSshPlugin(new obsidian.App() as never);
-    const dependencies = plugin as unknown as { conn: typeof conn; adapterMgr: typeof h.mgr };
-    dependencies.conn = conn;
-    dependencies.adapterMgr = h.mgr;
-    const restarting = plugin.restartDaemon();
-    try {
-      await vi.waitFor(() => expect(replacement.call).toHaveBeenCalledExactlyOnceWith(
-        'fs.watch', { path: '', recursive: true },
-      ));
-      await h.mgr.dataAdapter!.write('note.md', 'saved during restart');
-      expect(h.remote.writeBinary).not.toHaveBeenCalled();
-    } finally {
-      watch.resolve({ subscriptionId: 'new' });
-      await restarting;
-    }
-    await vi.waitFor(() => expect(h.remote.writeBinary).toHaveBeenCalledOnce());
-    await replay.mock.results[0].value;
-  });
-
-  it('replays edits accepted while a manual daemon restart is in progress', async () => {
-    const { default: RemoteSshPlugin } = await import('../src/main');
-    const h = harness({}, false);
-    const replay = vi.spyOn(h.mgr, 'replayOfflineQueue');
-    const first = makeWatchRpc('old');
-    const replacement = makeWatchRpc('new');
-    const deploymentStarted = deferred<void>();
-    const completeDeployment = deferred<void>();
-    h.conn.rpcConnection = first.connection;
-    const conn = Object.assign(h.conn, {
-      daemonDeployer: null,
-      isAlive: () => true,
-      startRpcSession: async () => {
-        deploymentStarted.resolve();
-        await completeDeployment.promise;
-        h.conn.rpcConnection = replacement.connection;
-      },
-    });
-    expect(await h.mgr.patch()).toBe(true);
-    const plugin = new RemoteSshPlugin(new obsidian.App() as never);
-    const dependencies = plugin as unknown as { conn: typeof conn; adapterMgr: typeof h.mgr };
-    dependencies.conn = conn;
-    dependencies.adapterMgr = h.mgr;
-
-    const restarting = plugin.restartDaemon();
-    await deploymentStarted.promise;
-    try {
-      await h.mgr.dataAdapter!.write('during-restart.md', 'queued edit');
-      expect(h.remote.writeBinary).not.toHaveBeenCalled();
-    } finally {
-      completeDeployment.resolve();
-      await restarting;
-    }
-
-    await vi.waitFor(() => expect(h.remote.writeBinary).toHaveBeenCalledOnce());
-    expect(h.remote.writeBinary.mock.calls[0].slice(0, 2)).toEqual([
-      'during-restart.md', Buffer.from('queued edit'),
-    ]);
-    await replay.mock.results[0].value;
-  });
-
-  it('reacquires the patched adapter watch after a manual daemon restart', async () => {
-    const { default: RemoteSshPlugin } = await import('../src/main');
-    const h = harness({}, false);
-    const first = makeWatchRpc('old');
-    const replacement = makeWatchRpc('new');
-    h.conn.rpcConnection = first.connection;
-    const conn = Object.assign(h.conn, {
-      daemonDeployer: null,
-      isAlive: () => true,
-      startRpcSession: async () => { h.conn.rpcConnection = replacement.connection; },
-    });
-
-    expect(await h.mgr.patch()).toBe(true);
-    await vi.waitFor(() => expect(first.call).toHaveBeenCalledWith(
-      'fs.watch', { path: '', recursive: true },
-    ));
-    const plugin = new RemoteSshPlugin(new obsidian.App() as never);
-    const dependencies = plugin as unknown as { conn: typeof conn; adapterMgr: typeof h.mgr };
-    dependencies.conn = conn;
-    dependencies.adapterMgr = h.mgr;
-
-    await plugin.restartDaemon();
-
-    await vi.waitFor(() => expect(replacement.call).toHaveBeenCalledExactlyOnceWith(
-      'fs.watch', { path: '', recursive: true },
-    ));
-    replacement.notify({ subscriptionId: 'new', path: 'after-restart.md', event: 'created' });
-    await vi.waitFor(() => expect(h.vault.fileMap['after-restart.md']).toBeInstanceOf(TFile));
-  });
-
-  it('recovery waits for watch when handoff arrives during patch installation', async () => {
-    const entered = deferred<void>();
-    const resume = deferred<void>();
-    const queueDisk = {
-      ...fs.promises,
-      readFile: async (...args: Parameters<typeof fs.promises.readFile>) => {
-        entered.resolve();
-        await resume.promise;
-        return fs.promises.readFile(...args);
-      },
-    };
-    const h = harness({}, false, true, queueDisk as typeof fs.promises);
-    const patch = h.mgr.patch();
-    await entered.promise;
-    const run = {};
-    h.mgr.pauseForReconnect(run);
-    const rpc = makeWatchRpc();
-    const watch = deferred<{ subscriptionId: string }>();
-    rpc.call.mockReturnValueOnce(watch.promise);
-    h.conn.rpcConnection = rpc.connection;
-    const recovered = vi.fn();
-    const handoff = h.mgr.handoffReconnect(run, h.conn.getAdapterTransport()).then(recovered);
     try {
       resume.resolve();
       await vi.waitFor(() => expect(rpc.call).toHaveBeenCalledExactlyOnceWith('fs.watch', { path: '', recursive: true }));

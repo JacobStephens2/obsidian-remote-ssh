@@ -314,3 +314,30 @@ it('stages the remote directory used by the destination shadow window', async ()
     rmSync(vaultDir, { recursive: true, force: true });
   }
 });
+
+it('starts one offline replay when reconnect recovers before initial patch returns', async () => {
+  const h = harness();
+  h.settings.reconnectMaxRetries = 3;
+  h.adapterMgr.dataAdapter = null;
+  const patched = deferred<boolean>();
+  const patch = vi.fn(() => patched.promise);
+  Object.assign(h.adapterMgr, { patch });
+  Object.assign(h.conn, { connectSsh: vi.fn().mockResolvedValue(undefined) });
+  vi.spyOn(h.plugin, 'saveSettings').mockResolvedValue(undefined);
+
+  const connecting = h.plugin.connectProfile(h.conn.activeProfile as SshProfile);
+  await vi.waitFor(() => expect(patch).toHaveBeenCalledOnce());
+  await h.p.startReconnect();
+  h.adapterMgr.dataAdapter = { list: h.list, isReconnecting: () => false };
+  const recover = h.startReconnect.mock.calls[0][0];
+  await recover.handoff({
+    client: {} as AdapterTransport['client'],
+    remoteBasePath: '/vault',
+    rpcConnection: null,
+  });
+  recover.onState({ kind: 'recovered' });
+  patched.resolve(true);
+  await connecting;
+
+  expect(h.replayOfflineQueue).toHaveBeenCalledOnce();
+});

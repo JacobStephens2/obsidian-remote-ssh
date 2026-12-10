@@ -90,9 +90,14 @@ export class FsChangeListener {
 
     binding.subscriptionId = subscriptionId;
     logger.info(`fs.watch subscribed: ${subscriptionId}`);
-    const pendingFrames = binding.pendingFrames;
-    binding.pendingFrames = [];
-    for (const frame of pendingFrames) this.applyNotification(binding, frame);
+    if (binding.pendingFrames.length) void this.drainPendingFrames(binding);
+  }
+
+  private async drainPendingFrames(binding: WatchBinding): Promise<void> {
+    // Keep admitting frames to this buffer during the drain so a newer
+    // delete or rename cannot overtake a buffered metadata read.
+    for (const frame of binding.pendingFrames) await this.applyNotification(binding, frame);
+    binding.pendingFrames.length = 0;
   }
 
   private async release(binding: WatchBinding, subscriptionId: string): Promise<void> {
@@ -117,26 +122,30 @@ export class FsChangeListener {
     // outlast the registry entry that would have suppressed the frame.
     if (!action || this.localOps.isSelfOriginated(action.vaultPath)) return;
     const frame = { params, action };
-    if (binding.subscriptionId === null) {
+    if (binding.subscriptionId === null || binding.pendingFrames.length > 0) {
       binding.pendingFrames.push(frame);
       return;
     }
-    this.applyNotification(binding, frame);
+    void this.applyNotification(binding, frame);
   }
 
-  private applyNotification(binding: WatchBinding, { params, action }: WatchFrame): void {
+  private async applyNotification(binding: WatchBinding, { params, action }: WatchFrame): Promise<void> {
     if (this.binding !== binding || params.subscriptionId !== binding.subscriptionId) return;
 
-    this.dataAdapter.invalidateRemotePath(action.remotePath);
-    let newVaultPath: string | undefined;
-    if (params.event === 'renamed' && params.newPath) {
-      const newAction = interpretWatchEvent(params.newPath, this.pathMapper);
-      if (newAction) {
-        this.dataAdapter.invalidateRemotePath(newAction.remotePath);
-        newVaultPath = newAction.vaultPath;
+    try {
+      this.dataAdapter.invalidateRemotePath(action.remotePath);
+      let newVaultPath: string | undefined;
+      if (params.event === 'renamed' && params.newPath) {
+        const newAction = interpretWatchEvent(params.newPath, this.pathMapper);
+        if (newAction) {
+          this.dataAdapter.invalidateRemotePath(newAction.remotePath);
+          newVaultPath = newAction.vaultPath;
+        }
       }
+      await this.applyChange(binding, action.vaultPath, newVaultPath, params.event);
+    } catch (e) {
+      logger.warn(`applyNotification(${params.event}) failed for ${action.vaultPath}: ${errorMessage(e)}`);
     }
-    void this.applyChange(binding, action.vaultPath, newVaultPath, params.event);
   }
 
   private async applyChange(

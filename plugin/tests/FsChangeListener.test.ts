@@ -115,12 +115,41 @@ describe('FsChangeListener lifecycle', () => {
     await ready;
     rpc.notify({ subscriptionId: 'unrelated', event: 'created', path: 'also-wrong.md' });
 
+    await vi.waitFor(() => expect(trigger).toHaveBeenCalledTimes(2));
     expect(cache.has('first.md')).toBe(false);
     expect(client.stat.mock.calls).toEqual([['first.md'], ['second.md']]);
     expect(trigger.mock.calls).toEqual([
       ['create', expect.objectContaining({ path: 'first.md' })],
       ['create', expect.objectContaining({ path: 'second.md' })],
     ]);
+  });
+
+  it('reflects a buffered modify before its buffered delete', async () => {
+    const { listener, client, files, trigger } = harness();
+    const initial = makeWatchRpc('initial');
+    await listener.bind(initial.connection.rpc, client);
+    initial.notify({ subscriptionId: 'initial', event: 'created', path: 'note.md' });
+    await vi.waitFor(() => expect(files['note.md']).toBeDefined());
+    listener.unbind();
+    trigger.mockClear();
+
+    const recovered = makeWatchRpc('recovered');
+    const watch = deferred<{ subscriptionId: string }>();
+    const stat = deferred<RemoteStat>();
+    client.stat.mockReturnValueOnce(stat.promise);
+    recovered.call.mockReturnValueOnce(watch.promise);
+    const ready = listener.bind(recovered.connection.rpc, client);
+    await Promise.resolve();
+    recovered.notify({ subscriptionId: 'recovered', path: 'note.md', event: 'modified' });
+    recovered.notify({ subscriptionId: 'recovered', path: 'note.md', event: 'deleted' });
+    watch.resolve({ subscriptionId: 'recovered' });
+    await vi.waitFor(() => expect(client.stat).toHaveBeenCalledTimes(2));
+    stat.reject(new Error('file already gone'));
+    await ready;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    expect(trigger.mock.calls.map(([event]) => event)).toEqual(['modify', 'delete']);
+    expect(files['note.md']).toBeUndefined();
   });
 
   it.each(['success', 'failure'])('keeps the replacement binding after a late %s', async (outcome) => {

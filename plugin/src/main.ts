@@ -443,7 +443,7 @@ export default class RemoteSshPlugin extends Plugin {
     let finished: boolean;
     try {
       if (this.conn.daemonDeployer && this.conn.isAlive()) {
-        try { await this.conn.daemonDeployer.stop(); } catch { /* best effort */ }
+        try { await this.conn.daemonDeployer.stop(isCurrent); } catch { /* best effort */ }
       }
       if (!isCurrent()) throw new Error('Daemon restart was superseded');
       if (this.conn.rpcConnection) {
@@ -554,7 +554,7 @@ export default class RemoteSshPlugin extends Plugin {
       void this.disconnect().catch(() => { /* already errored */ });
       return;
     }
-    if (this.reconnectRun) return;
+    if (this.reconnectRun || this.recoveredStartupRevision === attempt) return;
 
     const userLabel = ConnectionManager.formatUserLabel(this.settings);
     new Notice(
@@ -828,8 +828,12 @@ export default class RemoteSshPlugin extends Plugin {
       // forget: the user's already-back state is independent of the
       // replay outcome, and individual op failures stay in the queue
       // for the next reconnect.
-      if (da) void this.replayAfterReconnect(da, this.settingsRecovery);
-      else this.settingsRecovery = null;
+      if (da) {
+        this.recoveredStartupRevision = this.startupRevision;
+        void this.replayAfterReconnect(da, this.settingsRecovery);
+      } else {
+        this.settingsRecovery = null;
+      }
     } else if (s.kind === 'failed') {
       // Give up: tear the patched adapter down so Obsidian falls
       // back to local file:// reads instead of blocking forever on a
@@ -929,6 +933,8 @@ export default class RemoteSshPlugin extends Plugin {
   private connecting: Promise<void> | null = null;
   private disconnecting: Promise<void> | null = null;
   private reconnectRun: object | null = null;
+  // Recovery can start replay before the initial patch continuation runs.
+  private recoveredStartupRevision: number | null = null;
 
   private replaceStartup(): number {
     this.startupRevision++;

@@ -115,10 +115,19 @@ export class ServerDeployer {
 
   constructor(private readonly ssh: DeployerSshClient) {}
 
-  async deploy(opts: DeployOptions): Promise<DeployResult> {
+  async deploy(opts: DeployOptions, isCurrent: () => boolean = () => true): Promise<DeployResult> {
+    const assertCurrent = () => {
+      if (!isCurrent()) throw new Error('Daemon deployment was superseded');
+    };
+    const run = (command: string) => {
+      // The SSH client can be reused by recovery between remote operations.
+      assertCurrent();
+      return this.run(command);
+    };
     // Absolutise every path against the remote's $HOME up-front. We
     // never read or hardcode a specific shape (`/home/...`,
     // `/Users/...`, container paths); the actual remote answers.
+    assertCurrent();
     const home = await this.ssh.getRemoteHome();
     const remoteBinaryPath = resolveRemotePath(opts.remoteBinaryPath ?? DEFAULTS.remoteBinaryPath, home);
     const remoteTokenPath  = resolveRemotePath(opts.remoteTokenPath  ?? DEFAULTS.remoteTokenPath,  home);
@@ -131,7 +140,7 @@ export class ServerDeployer {
     const killPattern = buildKillPattern(remoteBinaryPath, home);
 
     logger.info(`ServerDeployer: ensuring ${remoteDir}/ exists`);
-    await this.run(`mkdir -p ${shellQuote(remoteDir)} && chmod 700 ${shellQuote(remoteDir)}`);
+    await run(`mkdir -p ${shellQuote(remoteDir)} && chmod 700 ${shellQuote(remoteDir)}`);
 
     if (killExisting) {
       logger.info(`ServerDeployer: killing any prior daemon (pkill -f ${killPattern})`);
@@ -140,25 +149,26 @@ export class ServerDeployer {
       // this, an upgrade leaves the prior daemon alive and the upload
       // below hits ETXTBSY (text file busy) on Linux because the
       // binary it's overwriting is still being executed.
-      await this.run(`pkill -f ${shellQuote(killPattern)} 2>/dev/null || true`);
+      await run(`pkill -f ${shellQuote(killPattern)} 2>/dev/null || true`);
       // Defense in depth: also unlink the binary itself. If pkill
       // missed (e.g., the prior daemon was started under a different
       // path shape we can't predict), Linux still lets us unlink an
       // executable that's running — the inode stays alive for the
       // existing process while the path is freed for our new file.
-      await this.run(`rm -f ${shellQuote(remoteBinaryPath)} ${shellQuote(remoteSocketPath)} ${shellQuote(remoteTokenPath)}`);
+      await run(`rm -f ${shellQuote(remoteBinaryPath)} ${shellQuote(remoteSocketPath)} ${shellQuote(remoteTokenPath)}`);
     }
 
     logger.info(`ServerDeployer: uploading binary → ${remoteBinaryPath}`);
+    assertCurrent();
     await this.ssh.uploadFile(opts.localBinaryPath, remoteBinaryPath);
-    await this.run(`chmod 700 ${shellQuote(remoteBinaryPath)}`);
+    await run(`chmod 700 ${shellQuote(remoteBinaryPath)}`);
 
     // Phase D-δ / F23: verify the bytes that landed on disk match
     // what we shipped. Catches network corruption + a malicious host
     // swapping the binary between SFTP-upload and our subsequent
     // `nohup` (small window, but the cost of catching it is one
     // `sha256sum` exec ≈ a few ms on a small daemon binary).
-    await this.verifyRemoteSha256(opts.localBinaryPath, remoteBinaryPath);
+    await this.verifyRemoteSha256(opts.localBinaryPath, remoteBinaryPath, run);
 
     logger.info('ServerDeployer: starting daemon');
     const startCmd = [
@@ -172,9 +182,10 @@ export class ServerDeployer {
     // The launching shell exits as soon as nohup detaches, so this
     // exec returns almost immediately even though the daemon keeps
     // running.
-    await this.run(startCmd);
+    await run(startCmd);
 
-    const token = await this.waitForToken(remoteTokenPath, waitMs);
+    const token = await this.waitForToken(remoteTokenPath, waitMs, assertCurrent);
+    assertCurrent();
     this.deployedState = {
       binary: remoteBinaryPath,
       socket: remoteSocketPath,
@@ -190,11 +201,12 @@ export class ServerDeployer {
    * pkill pattern deploy() chose, so a daemon stays killable even if
    * the running argv differs from the absolutised launch path.
    */
-  async stop(): Promise<void> {
+  async stop(isCurrent: () => boolean = () => true): Promise<void> {
     const state = this.deployedState;
-    if (!state) return;
+    if (!state || !isCurrent()) return;
     logger.info(`ServerDeployer: stopping daemon at ${state.binary}`);
     await this.run(`pkill -f ${shellQuote(state.killPattern)} 2>/dev/null || true`);
+    if (!isCurrent()) return;
     await this.run(`rm -f ${shellQuote(state.binary)} ${shellQuote(state.socket)} ${shellQuote(state.token)}`);
     this.deployedState = null;
   }
@@ -218,9 +230,13 @@ export class ServerDeployer {
    * makes that diagnosable instead of silently disabling the
    * verification.
    */
-  private async verifyRemoteSha256(localPath: string, remoteAbsPath: string): Promise<void> {
+  private async verifyRemoteSha256(
+    localPath: string,
+    remoteAbsPath: string,
+    run: (command: string) => Promise<string>,
+  ): Promise<void> {
     const expected = await computeFileSha256(localPath);
-    const out = await this.run(`sha256sum ${shellQuote(remoteAbsPath)}`);
+    const out = await run(`sha256sum ${shellQuote(remoteAbsPath)}`);
     // sha256sum output is `<hex>  <path>\n`; we only care about
     // the leading hex. trim() first so leading whitespace from
     // exotic implementations doesn't shift the split off the hex.
@@ -243,10 +259,11 @@ export class ServerDeployer {
     return r.stdout;
   }
 
-  private async waitForToken(remoteTokenPath: string, timeoutMs: number): Promise<string> {
+  private async waitForToken(remoteTokenPath: string, timeoutMs: number, assertCurrent: () => void): Promise<string> {
     const deadline = Date.now() + timeoutMs;
     let lastErr: unknown = null;
     while (Date.now() < deadline) {
+      assertCurrent();
       try {
         const buf = await this.ssh.readRemoteFile(remoteTokenPath);
         const token = buf.toString('utf8').trim();
