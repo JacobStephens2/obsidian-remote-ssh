@@ -6,16 +6,13 @@ vi.mock('../src/ui/RemoteTerminalView', () => ({
   RemoteTerminalView: class {}, VIEW_TYPE_REMOTE_TERMINAL: 'remote-terminal',
 }));
 import { App, clearNotices, recordedNotices, type ListedFiles } from 'obsidian';
-import type { RemoteFsClient } from '../src/adapter/RemoteFsClient';
-import { SftpDataAdapter } from '../src/adapter/SftpDataAdapter';
-import { DirCache } from '../src/cache/DirCache';
-import { ReadCache } from '../src/cache/ReadCache';
-import type { ConnectionManager } from '../src/ConnectionManager';
+import type { SftpDataAdapter } from '../src/adapter/SftpDataAdapter';
+import type { AdapterTransport, ConnectionManager } from '../src/ConnectionManager';
 import RemoteSshPlugin from '../src/main';
 import { ShadowStartupCoordinator } from '../src/shadow/ShadowStartupCoordinator';
 import { ShadowVaultBootstrap } from '../src/shadow/ShadowVaultBootstrap';
 import { SftpClient } from '../src/ssh/SftpClient';
-import { SyncState } from '../src/types';
+import { SyncState, type SshProfile } from '../src/types';
 import { deferred } from './helpers/deferred';
 
 type ReconnectOptions = Parameters<ConnectionManager['startReconnect']>[0];
@@ -28,7 +25,6 @@ function harness() {
   const resume = vi.fn();
   const settingsLifetime = { stop: vi.fn(), pause: vi.fn(), resume: vi.fn() };
   const list = vi.fn();
-  const setReconnecting = vi.fn();
   const replayOfflineQueue = vi.fn();
   const startReconnect = vi.fn<(opts: ReconnectOptions) => Promise<void>>().mockResolvedValue(undefined);
   // Terminal wiring is intentionally tested with the lifetime owner substituted;
@@ -52,7 +48,10 @@ function harness() {
   p.conn = conn;
   const adapterMgr = {
     restore, isPatched: () => true, replayOfflineQueue,
-    dataAdapter: { setReconnecting, list, isReconnecting: () => false } as Partial<SftpDataAdapter> | null,
+    dataAdapter: { list, isReconnecting: () => false } as Partial<SftpDataAdapter> | null,
+    pauseForReconnect: vi.fn(),
+    handoffReconnect: vi.fn(async (_run: object, _transport: AdapterTransport) => {}),
+    finishReconnect: vi.fn(),
   };
   p.adapterMgr = adapterMgr;
   p.statusBar = { remove: vi.fn(), update: vi.fn() };
@@ -61,7 +60,7 @@ function harness() {
   p.state = SyncState.IDLE;
   p.setState = vi.fn((state) => { p.state = state; });
   plugin.app.workspace.detachLeavesOfType = vi.fn();
-  return { plugin, p, settings, conn, adapterMgr, restore, stop, pause, resume, startReconnect, list, setReconnecting, replayOfflineQueue, settingsLifetime };
+  return { plugin, p, settings, conn, adapterMgr, restore, stop, pause, resume, startReconnect, list, replayOfflineQueue, settingsLifetime };
 }
 
 afterEach(() => { vi.restoreAllMocks(); clearNotices(); });
@@ -173,18 +172,39 @@ describe('plugin terminal adapter lifetimes', () => {
     await h.p.startReconnect();
     expect(h.pause).toHaveBeenCalledBefore(h.startReconnect);
     expect(h.settingsLifetime.pause).toHaveBeenCalledBefore(h.startReconnect);
-    const [{ onState, setAdapterReconnecting }] = h.startReconnect.mock.calls[0];
-    setAdapterReconnecting(true);
+    expect(h.adapterMgr.pauseForReconnect).toHaveBeenCalledBefore(h.startReconnect);
+    const [{ onState }] = h.startReconnect.mock.calls[0];
     Object.assign(h.conn, { rpcConnection: rpc });
     onState({ kind: 'recovered' });
-    expect(h.setReconnecting).toHaveBeenLastCalledWith(false);
-    expect(h.setReconnecting).toHaveBeenCalledBefore(h.resume);
+    const [run] = h.adapterMgr.pauseForReconnect.mock.calls[0];
+    expect(h.adapterMgr.finishReconnect).toHaveBeenCalledExactlyOnceWith(run);
+    expect(h.adapterMgr.finishReconnect).toHaveBeenCalledBefore(h.resume);
     expect(h.resume).toHaveBeenCalledWith({ adapter: { list: expect.any(Function) }, rpcConnection: rpc, ignoreDirs: [] });
     expect(h.replayOfflineQueue).toHaveBeenCalledWith('after-reconnect');
     expect(h.settingsLifetime.resume).not.toHaveBeenCalled();
     replay.resolve();
     await replay.promise;
     expect(h.settingsLifetime.resume).toHaveBeenCalledOnce();
+  });
+
+  it('lets recovery own offline replay when initial patching overlaps reconnect', async () => {
+    const h = harness();
+    h.settings.reconnectMaxRetries = 3;
+    const installed = deferred<boolean>();
+    const patch = vi.fn(() => installed.promise);
+    Object.assign(h.adapterMgr, { patch });
+    Object.assign(h.conn, { connectSsh: vi.fn().mockResolvedValue(undefined) });
+    vi.spyOn(h.plugin, 'saveSettings').mockResolvedValue(undefined);
+
+    const connecting = h.plugin.connectProfile(h.conn.activeProfile as SshProfile);
+    await vi.waitFor(() => expect(patch).toHaveBeenCalledOnce());
+    await h.p.startReconnect();
+    installed.resolve(true);
+    await connecting;
+    expect(h.replayOfflineQueue).not.toHaveBeenCalled();
+
+    h.startReconnect.mock.calls[0][0].onState({ kind: 'recovered' });
+    expect(h.replayOfflineQueue).toHaveBeenCalledExactlyOnceWith('after-reconnect');
   });
 
   it('ignores replay completion after another reconnect has started', async () => {
@@ -214,39 +234,37 @@ describe('plugin terminal adapter lifetimes', () => {
     expect(recordedNotices()).toEqual(['Remote SSH: reconnect cancelled']);
   });
 
-  it('uses the profile root when the same RPC adapter resumes over SFTP', async () => {
+  it('uses the same reconnect run for pause and the awaited transport handoff', async () => {
     const h = harness();
     h.settings.reconnectMaxRetries = 3;
-    const list = vi.fn().mockResolvedValue([]);
-    const client = { list } as unknown as RemoteFsClient;
-    h.adapterMgr.dataAdapter = new SftpDataAdapter({} as RemoteFsClient, '', new ReadCache(), new DirCache(), 'vault');
-    h.resume.mockImplementation(({ adapter }) => adapter.list('notes'));
-
+    const watch = deferred<void>();
+    h.adapterMgr.handoffReconnect.mockReturnValue(watch.promise);
     await h.p.startReconnect();
-    const [retry] = h.startReconnect.mock.calls[0];
-    retry.setAdapterReconnecting(true);
-    retry.hooks.swapClient(client);
-    retry.onState({ kind: 'recovered' });
-    await h.resume.mock.results[0].value;
-    expect(list).toHaveBeenCalledWith('/vault/notes');
+    const [{ handoff }] = h.startReconnect.mock.calls[0];
+    const transport = { client: {} as AdapterTransport['client'], remoteBasePath: '', rpcConnection: null };
+    const settled = vi.fn();
+    const pending = handoff(transport).then(settled);
+    const [run] = h.adapterMgr.pauseForReconnect.mock.calls[0];
+    expect(h.adapterMgr.handoffReconnect).toHaveBeenCalledExactlyOnceWith(run, transport);
+    await Promise.resolve();
+    expect(settled).not.toHaveBeenCalled();
+    expect(h.replayOfflineQueue).not.toHaveBeenCalled();
+    watch.resolve();
+    await pending;
+    expect(settled).toHaveBeenCalledOnce();
   });
 
-  it('rebinds an adapter installed during an automatic retry', async () => {
+  it('resumes an adapter installed during an automatic retry', async () => {
     const h = harness();
     h.settings.reconnectMaxRetries = 3;
-    const adapter = { setReconnecting: vi.fn(), swapClient: vi.fn(), list: vi.fn(), isReconnecting: () => false };
+    const adapter = { list: vi.fn(), isReconnecting: () => false };
     h.adapterMgr.dataAdapter = null;
     await h.p.startReconnect();
     const [retry] = h.startReconnect.mock.calls[0];
-    retry.setAdapterReconnecting(true);
     h.adapterMgr.dataAdapter = adapter;
-    const client = {} as RemoteFsClient;
-    retry.hooks.swapClient(client);
     retry.onState({ kind: 'recovered' });
 
-    expect(adapter.swapClient).toHaveBeenCalledWith(client, '/vault');
-    expect(adapter.setReconnecting.mock.calls).toEqual([[true], [false]]);
-    expect(adapter.swapClient).toHaveBeenCalledBefore(h.resume);
+    expect(h.adapterMgr.finishReconnect).toHaveBeenCalledBefore(h.resume);
     expect(h.p.state).toBe(SyncState.CONNECTED);
   });
 
@@ -295,4 +313,31 @@ it('stages the remote directory used by the destination shadow window', async ()
   } finally {
     rmSync(vaultDir, { recursive: true, force: true });
   }
+});
+
+it('starts one offline replay when reconnect recovers before initial patch returns', async () => {
+  const h = harness();
+  h.settings.reconnectMaxRetries = 3;
+  h.adapterMgr.dataAdapter = null;
+  const patched = deferred<boolean>();
+  const patch = vi.fn(() => patched.promise);
+  Object.assign(h.adapterMgr, { patch });
+  Object.assign(h.conn, { connectSsh: vi.fn().mockResolvedValue(undefined) });
+  vi.spyOn(h.plugin, 'saveSettings').mockResolvedValue(undefined);
+
+  const connecting = h.plugin.connectProfile(h.conn.activeProfile as SshProfile);
+  await vi.waitFor(() => expect(patch).toHaveBeenCalledOnce());
+  await h.p.startReconnect();
+  h.adapterMgr.dataAdapter = { list: h.list, isReconnecting: () => false };
+  const recover = h.startReconnect.mock.calls[0][0];
+  await recover.handoff({
+    client: {} as AdapterTransport['client'],
+    remoteBasePath: '/vault',
+    rpcConnection: null,
+  });
+  recover.onState({ kind: 'recovered' });
+  patched.resolve(true);
+  await connecting;
+
+  expect(h.replayOfflineQueue).toHaveBeenCalledOnce();
 });

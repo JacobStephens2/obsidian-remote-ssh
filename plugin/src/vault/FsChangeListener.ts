@@ -1,301 +1,225 @@
-import { App, TFile, TFolder } from 'obsidian';
-import type { SftpDataAdapter } from '../adapter/SftpDataAdapter';
+import { toObsidianStat, type SftpDataAdapter } from '../adapter/SftpDataAdapter';
 import type { LocalOpRegistry } from '../adapter/LocalOpRegistry';
+import type { RemoteFsClient } from '../adapter/RemoteFsClient';
 import type { PathMapper } from '../path/PathMapper';
-import type { RpcConnection } from '../transport/RpcConnection';
+import type { RpcClient } from '../transport/RpcClient';
 import type { FsChangedParams } from '../proto/types';
-import { interpretWatchEvent } from '../path/WatchEventFilter';
-import { VaultModelBuilder } from './VaultModelBuilder';
+import { interpretWatchEvent, type WatchEventAction } from '../path/WatchEventFilter';
+import type { VaultModelBuilder } from './VaultModelBuilder';
 import { logger } from '../util/logger';
 import { perfTracer } from '../util/PerfTracer';
-import { errorMessage } from "../util/errorMessage";
+import { errorMessage } from '../util/errorMessage';
 
-/**
- * Owns the daemon-side `fs.watch` subscription and its notification
- * pipeline: receive `fs.changed` push frames, invalidate the relevant
- * cache entries on the SftpDataAdapter, then mutate the vault model
- * via `VaultModelBuilder` so File Explorer / Quick Switcher /
- * MetadataCache pick up creates / deletes / renames the same way
- * Obsidian's local-FS watcher would.
- *
- * Extracted from main.ts (Phase Refactor / God-file split, PR 3/3).
- * The listener owns three pieces of state that used to live as
- * private fields on the plugin (rpcWatchSubscriptionId,
- * rpcWatchHandlerDisposer, activePathMapper) — collapsing them here
- * removes one entire concern from the plugin's surface.
- *
- * Lifecycle:
- *
- *   subscribe(...)        — patchAdapter runs subscribe once when the
- *                           transport is RPC. Idempotent.
- *   prepareForReconnect() — reconnectAttempt drops local state before
- *                           re-establishing the SSH session (the
- *                           daemon-side subscription is already dead).
- *   resumeAfterReconnect  — reconnectAttempt rebinds against the fresh
- *                           rpc / adapter using the previously-captured
- *                           pathMapper. No-op if subscribe() never ran.
- *   unsubscribe(rpc)      — restoreAdapter sends fs.unwatch and clears
- *                           all state. Safe to call when nothing was
- *                           subscribed.
- */
+type WatchRpc = Pick<RpcClient, 'call' | 'onNotification' | 'onClose'>;
+
+interface WatchFrame {
+  params: FsChangedParams;
+  action: WatchEventAction;
+}
+
+interface PendingChange {
+  paths: string[];
+  done: Promise<void>;
+}
+
+interface WatchBinding {
+  rpc: WatchRpc;
+  client: Pick<RemoteFsClient, 'stat'>;
+  ready: Promise<void>;
+  subscriptionId: string | null;
+  pendingFrames: WatchFrame[];
+  pendingChanges: Set<PendingChange>;
+  disposeNotification?: () => void;
+  disposeClose?: () => void;
+}
+
+/** Reflects live daemon changes for one shadow vault adapter patch. */
 export class FsChangeListener {
-  private subscriptionId: string | null = null;
-  private handlerDisposer: (() => void) | null = null;
-  /**
-   * Last pathMapper passed to subscribe(). Cleared only by the
-   * server-aware unsubscribe (= adapter restore), so reconnect can
-   * use it to resume against a fresh rpc/adapter pair.
-   */
-  private lastPathMapper: PathMapper | null = null;
-  /**
-   * Echo-dedup registry shared with the writer's `SftpDataAdapter`
-   * (#341). Captured at subscribe() like `lastPathMapper` so a
-   * reconnect resumes against the same instance the adapter is still
-   * recording into. Null when the wiring didn't supply one — then
-   * every echo applies as before.
-   */
-  private lastLocalOpRegistry: LocalOpRegistry | null = null;
+  private binding: WatchBinding | null = null;
 
-  constructor(private readonly app: App) {}
+  constructor(
+    private readonly dataAdapter: Pick<SftpDataAdapter, 'invalidateRemotePath' | 'toRemote'>,
+    private readonly pathMapper: PathMapper,
+    private readonly localOps: LocalOpRegistry,
+    private readonly builder: VaultModelBuilder,
+  ) {}
 
-  /** True if subscribe() ran since the last unsubscribe. */
-  hasContext(): boolean {
-    return this.lastPathMapper !== null;
+  /** Acquire a recursive watch best-effort, sharing pending work for the same RPC. */
+  bind(rpc: WatchRpc, client: Pick<RemoteFsClient, 'stat'>): Promise<void> {
+    if (this.binding?.rpc === rpc) return this.binding.ready;
+    this.unbind();
+    const binding: WatchBinding = {
+      rpc,
+      client,
+      subscriptionId: null,
+      pendingFrames: [],
+      pendingChanges: new Set(),
+      ready: Promise.resolve().then(() => this.acquire(binding)),
+    };
+    this.binding = binding;
+    return binding.ready;
   }
 
-  /**
-   * Idempotent subscribe. Captures `dataAdapter` + `pathMapper` for the
-   * notification handler closure. The first call registers the handler
-   * *before* sending fs.watch so we can't miss the daemon's first
-   * pushed event.
-   */
-  async subscribe(opts: {
-    rpcConnection: RpcConnection;
-    dataAdapter: SftpDataAdapter;
-    pathMapper: PathMapper;
-    /**
-     * Shared with the writer adapter so the daemon's echo of an op we
-     * already reflected synchronously is dropped instead of
-     * double-firing `vault.trigger` (#341). Optional: omitting it
-     * preserves the legacy "apply every echo" behaviour.
-     */
-    localOpRegistry?: LocalOpRegistry;
-  }): Promise<void> {
-    if (this.subscriptionId) return;
+  /** Retire delivery immediately. A pending request cleans up when it settles. */
+  unbind(): void {
+    const binding = this.binding;
+    if (!binding) return;
+    this.binding = null;
+    binding.pendingFrames.length = 0;
+    binding.pendingChanges.clear();
+    binding.disposeNotification?.();
+    binding.disposeClose?.();
+    if (binding.subscriptionId !== null) void this.release(binding, binding.subscriptionId);
+  }
 
-    this.lastPathMapper = opts.pathMapper;
-    this.lastLocalOpRegistry = opts.localOpRegistry ?? null;
-    const rpc = opts.rpcConnection.rpc;
-    const handler = (params: FsChangedParams) =>
-      this.handleNotification(params, opts.dataAdapter, opts.pathMapper);
-    this.handlerDisposer = rpc.onNotification('fs.changed', handler);
-
+  private async acquire(binding: WatchBinding): Promise<void> {
+    if (this.binding !== binding) return;
+    let subscriptionId: string;
     try {
-      const result = await rpc.call('fs.watch', { path: '', recursive: true });
-      this.subscriptionId = result.subscriptionId;
-      logger.info(`fs.watch subscribed: ${this.subscriptionId}`);
+      binding.disposeClose = binding.rpc.onClose(() => {
+        if (this.binding === binding) this.unbind();
+      });
+      // The daemon can push frames before it acknowledges the watch.
+      binding.disposeNotification = binding.rpc.onNotification('fs.changed', (params) => {
+        this.handleNotification(binding, params);
+      });
+      const result = await binding.rpc.call('fs.watch', { path: '', recursive: true });
+      subscriptionId = result.subscriptionId;
     } catch (e) {
+      if (this.binding === binding) this.unbind();
       logger.error(`fs.watch failed: ${errorMessage(e)}`);
-      this.handlerDisposer?.();
-      this.handlerDisposer = null;
+      return;
+    }
+
+    if (this.binding !== binding) {
+      void this.release(binding, subscriptionId);
+      return;
+    }
+
+    binding.subscriptionId = subscriptionId;
+    logger.info(`fs.watch subscribed: ${subscriptionId}`);
+    const pendingFrames = binding.pendingFrames;
+    binding.pendingFrames = [];
+    for (const frame of pendingFrames) this.applyNotification(binding, frame);
+  }
+
+  private async release(binding: WatchBinding, subscriptionId: string): Promise<void> {
+    try {
+      await binding.rpc.call('fs.unwatch', { subscriptionId });
+    } catch (e) {
+      logger.warn(`fs.unwatch failed: ${errorMessage(e)}`);
     }
   }
 
-  /**
-   * Drop local subscription state without notifying the daemon — the
-   * underlying SSH session is dead, the daemon will GC the
-   * subscription on its own. Keeps `lastPathMapper` so resumeAfterReconnect
-   * can resubscribe against the same path scope.
-   */
-  prepareForReconnect(): void {
-    this.subscriptionId = null;
-    if (this.handlerDisposer) {
-      this.handlerDisposer();
-      this.handlerDisposer = null;
-    }
-  }
-
-  /**
-   * Re-subscribe after a successful reconnect, using the pathMapper
-   * captured by the most recent subscribe(). No-op if subscribe() was
-   * never called or if the subscription is already live (idempotent).
-   */
-  async resumeAfterReconnect(opts: {
-    rpcConnection: RpcConnection;
-    dataAdapter: SftpDataAdapter;
-  }): Promise<void> {
-    if (!this.lastPathMapper) return;
-    await this.subscribe({
-      rpcConnection: opts.rpcConnection,
-      dataAdapter: opts.dataAdapter,
-      pathMapper: this.lastPathMapper,
-      localOpRegistry: this.lastLocalOpRegistry ?? undefined,
-    });
-  }
-
-  /**
-   * Server-aware unsubscribe: notify the daemon (best-effort) and clear
-   * all local state including lastPathMapper. Called from the
-   * adapter-restore path. Safe when nothing was subscribed.
-   */
-  unsubscribe(rpcConnection: RpcConnection | null): void {
-    const id = this.subscriptionId;
-    this.subscriptionId = null;
-    this.lastPathMapper = null;
-    this.lastLocalOpRegistry = null;
-
-    if (id && rpcConnection) {
-      // Best-effort: if the daemon-side subscription is already gone
-      // (process restart, connection drop) the call will reject and
-      // we just log it.
-      rpcConnection.rpc.call('fs.unwatch', { subscriptionId: id })
-        .catch(e => logger.warn(`fs.unwatch failed: ${errorMessage(e)}`));
-    }
-    if (this.handlerDisposer) {
-      this.handlerDisposer();
-      this.handlerDisposer = null;
-    }
-  }
-
-  /**
-   * Translate a daemon-pushed `fs.changed` notification into a cache
-   * invalidation + a vault reconcile. The dataAdapter and pathMapper
-   * arguments come from the closure captured at subscribe() time.
-   */
-  private handleNotification(
-    params: FsChangedParams,
-    dataAdapter: SftpDataAdapter,
-    pathMapper: PathMapper,
-  ): void {
-    // T4a — first thing the reader sees after the daemon push frame
-    // is decoded. Stamping here (before any per-handler short-circuits)
-    // gives PerfAggregator the cleanest reader-side latency anchor.
-    // M3 will swap perfTracer.newCid() for the cid carried on the
-    // notification's envelope meta so this point joins the writer's
-    // S.adp/S.rpc spans on the same correlation id.
+  private handleNotification(binding: WatchBinding, params: FsChangedParams): void {
+    if (this.binding !== binding) return;
+    // T4a anchors reader latency at frame receipt, before path filtering or buffering.
     perfTracer.point('T4a', perfTracer.newCid(), {
       path: params.path,
       event: params.event,
       subscriptionId: params.subscriptionId,
     });
-
-    if (this.subscriptionId && params.subscriptionId !== this.subscriptionId) {
+    if (binding.subscriptionId !== null && params.subscriptionId !== binding.subscriptionId) return;
+    const action = interpretWatchEvent(params.path, this.pathMapper);
+    // Check writer echoes at receipt so waiting for an acknowledgement cannot
+    // outlast the registry entry that would have suppressed the frame.
+    if (!action || this.localOps.isSelfOriginated(action.vaultPath)) return;
+    const frame = { params, action };
+    if (binding.subscriptionId === null) {
+      binding.pendingFrames.push(frame);
       return;
     }
-
-    const action = interpretWatchEvent(params.path, pathMapper);
-    if (!action) return;
-
-    // #341 echo de-dup: the writer adapter records every op it
-    // applied (rename records both old + new), then reflects it
-    // synchronously. The daemon's fs.watch echo of that same op
-    // arrives here later — drop it so we don't fire a second
-    // vault.trigger for a change already reflected. The adapter
-    // already invalidated its own caches for a self-op, so skipping
-    // the whole handler (incl. invalidate) is correct. A single op
-    // can echo as >1 event (some watchers split rename into
-    // delete+create); checking action.vaultPath covers them all
-    // because both old and new were recorded. Other clients' changes
-    // never hit `record`, so their echoes still apply.
-    if (this.lastLocalOpRegistry?.isSelfOriginated(action.vaultPath)) {
-      return;
-    }
-
-    dataAdapter.invalidateRemotePath(action.remotePath);
-
-    let newVaultPath: string | undefined;
-    if (params.event === 'renamed' && params.newPath) {
-      const newAction = interpretWatchEvent(params.newPath, pathMapper);
-      if (newAction) {
-        dataAdapter.invalidateRemotePath(newAction.remotePath);
-        newVaultPath = newAction.vaultPath;
-      }
-    }
-
-    // The notification handler is sync; the model-mutation work
-    // ahead is async (we may need to stat through the patched
-    // adapter). Fire-and-forget with internal error logging so a
-    // failure doesn't bubble back to the RpcClient.
-    void this.applyChange(action.vaultPath, newVaultPath, params.event);
+    this.applyNotification(binding, frame);
   }
 
-  /**
-   * Apply one daemon-side filesystem notification to the vault model.
-   *
-   * Replaces the legacy `reconcileVaultPath` path that drove
-   * Obsidian's private `reconcileFile` / `reconcileFolder` API. That
-   * API throws on this Obsidian build (the `iu`/`nu` storm of
-   * `Cannot read properties of undefined (reading 'startsWith')`).
-   * `VaultModelBuilder` mutates the same `vault.fileMap` and fires
-   * the same `vault.trigger(create|delete|modify|rename)` events
-   * that File Explorer / MetadataCache / Templater / Dataview
-   * subscribe to, but does so via an event bus that doesn't trip the
-   * broken subscriber chain.
-   */
-  private async applyChange(
-    oldVaultPath: string,
-    newVaultPath: string | undefined,
-    event: FsChangedParams['event'],
-  ): Promise<void> {
-    // T4b → T5a — the model-mutation half of the reader-side pipeline.
-    // S.app spans the entry into applyChange through every
-    // VaultModelBuilder mutator (which emit T5a points just before
-    // their `vault.trigger(...)` calls).
-    const __t4b = perfTracer.begin('S.app');
-    const builder = new VaultModelBuilder(this.app.vault, { TFile, TFolder });
+  private applyNotification(binding: WatchBinding, { params, action }: WatchFrame): void {
+    if (this.binding !== binding || params.subscriptionId !== binding.subscriptionId) return;
 
     try {
-      switch (event) {
-        case 'created': {
-          // We need isDirectory + stat. Stat through the patched
-          // adapter so PathMapper / cache invalidation are honoured.
-          const stat = await this.app.vault.adapter.stat(oldVaultPath).catch(() => null);
-          if (!stat) {
-            logger.warn(`applyChange(created): stat failed for ${oldVaultPath}`);
-            return;
-          }
-          builder.insertOne({
-            path: oldVaultPath,
-            isDirectory: stat.type === 'folder',
-            ctime: stat.ctime ?? 0,
-            mtime: stat.mtime ?? 0,
-            size: stat.size ?? 0,
-          }, { ensureParents: true });
-          return;
-        }
-        case 'deleted': {
-          builder.removeOne(oldVaultPath);
-          return;
-        }
-        case 'modified': {
-          const stat = await this.app.vault.adapter.stat(oldVaultPath).catch(() => null);
-          if (stat) {
-            builder.modifyOne(oldVaultPath, {
-              ctime: stat.ctime ?? 0,
-              mtime: stat.mtime ?? 0,
-              size: stat.size ?? 0,
-            });
-          } else {
-            // Stat failed — race with a concurrent delete? Fire the
-            // modify event anyway so subscribers know the file
-            // changed; absent stat is better than swallowing.
-            builder.modifyOne(oldVaultPath);
-          }
-          return;
-        }
-        case 'renamed': {
-          if (!newVaultPath) {
-            logger.warn(`applyChange(renamed): missing newPath for ${oldVaultPath}`);
-            return;
-          }
-          builder.renameOne(oldVaultPath, newVaultPath);
-          return;
+      this.dataAdapter.invalidateRemotePath(action.remotePath);
+      let newVaultPath: string | undefined;
+      if (params.event === 'renamed' && params.newPath) {
+        const newAction = interpretWatchEvent(params.newPath, this.pathMapper);
+        if (newAction) {
+          this.dataAdapter.invalidateRemotePath(newAction.remotePath);
+          newVaultPath = newAction.vaultPath;
         }
       }
+      this.reflectInOrder(binding, action.vaultPath, newVaultPath, params.event);
     } catch (e) {
-      logger.warn(`applyChange(${event}) failed for ${oldVaultPath}: ${errorMessage(e)}`);
-    } finally {
-      perfTracer.end(__t4b, { event, path: oldVaultPath, newPath: newVaultPath });
+      logger.warn(`applyNotification(${params.event}) failed for ${action.vaultPath}: ${errorMessage(e)}`);
     }
   }
+
+  private reflectInOrder(
+    binding: WatchBinding,
+    path: string,
+    newPath: string | undefined,
+    event: FsChangedParams['event'],
+  ): void {
+    const paths = newPath ? [path, newPath] : [path];
+    const blockers: Promise<void>[] = [];
+    // A delete or rename must wait for earlier metadata on the affected
+    // paths and subtrees. Unrelated paths can reflect independently.
+    for (const pending of binding.pendingChanges) {
+      if (paths.some(path => pending.paths.some(other => pathsOverlap(path, other)))) {
+        blockers.push(pending.done);
+      }
+    }
+    const apply = () => this.applyChange(binding, path, newPath, event);
+    if (!blockers.length && (event === 'deleted' || event === 'renamed')) {
+      void apply();
+      return;
+    }
+    const done = blockers.length ? Promise.all(blockers).then(apply) : apply();
+    const pending = { paths, done };
+    binding.pendingChanges.add(pending);
+    void done.finally(() => binding.pendingChanges.delete(pending));
+  }
+
+  private async applyChange(
+    binding: WatchBinding,
+    path: string,
+    newPath: string | undefined,
+    event: FsChangedParams['event'],
+  ): Promise<void> {
+    if (this.binding !== binding) return;
+    const span = perfTracer.begin('S.app');
+    try {
+      switch (event) {
+        case 'created':
+        case 'modified': {
+          // Use the binding's client so recovery can reflect changes while the
+          // ordinary adapter is still gated. Check identity again before publishing.
+          const stat = await binding.client.stat(this.dataAdapter.toRemote(path)).catch(() => null);
+          if (this.binding !== binding) return;
+          if (!stat) {
+            // A concurrent delete can make stat fail. Still notify live subscribers.
+            if (event === 'modified') this.builder.modifyOne(path);
+            else logger.warn(`applyChange(created): stat failed for ${path}`);
+            return;
+          }
+          const { type, ...metadata } = toObsidianStat(stat);
+          if (event === 'modified') this.builder.modifyOne(path, metadata);
+          else this.builder.insertOne({ path, isDirectory: type === 'folder', ...metadata }, { ensureParents: true });
+          return;
+        }
+        case 'deleted':
+          this.builder.removeOne(path);
+          return;
+        case 'renamed':
+          if (newPath) this.builder.renameOne(path, newPath);
+          else logger.warn(`applyChange(renamed): missing newPath for ${path}`);
+          return;
+      }
+    } catch (e) {
+      logger.warn(`applyChange(${event}) failed for ${path}: ${errorMessage(e)}`);
+    } finally {
+      perfTracer.end(span, { event, path, newPath });
+    }
+  }
+}
+
+function pathsOverlap(path: string, other: string): boolean {
+  return !path || !other || path === other || path.startsWith(`${other}/`) || other.startsWith(`${path}/`);
 }

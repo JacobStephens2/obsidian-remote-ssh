@@ -19,10 +19,13 @@ vi.mock('../src/transport/ServerDeployer', async (orig) => {
   };
 });
 
-import { ConnectionManager, DaemonUnavailableError, type ConnectionDeps } from '../src/ConnectionManager';
+import { ConnectionManager, DaemonUnavailableError, type AdapterTransport, type ConnectionDeps } from '../src/ConnectionManager';
+import { SftpRemoteFsClient } from '../src/adapter/SftpRemoteFsClient';
 import { tryReuseExistingDaemon } from '../src/transport/DaemonProbe';
 import { establishRpcConnection } from '../src/transport/RpcConnection';
 import type { SshProfile } from '../src/types';
+import { deferred } from './helpers/deferred';
+import { makeWatchRpc } from './helpers/watchRpc';
 
 describe('ConnectionManager static helpers', () => {
   it('resolveClientId sanitizes explicit clientId overrides', () => {
@@ -208,29 +211,80 @@ describe('ConnectionManager.startRpcSession — daemon binary fallback (#397)', 
     expect(deployMock.mock.calls[0][0]).toMatchObject({ localBinaryPath: '/local/daemon' });
   });
 
+  it('closes a superseded handshake without replacing the live RPC', async () => {
+    const mgr = new ConnectionManager(makeClient(), { locateDaemonBinary: () => '/local/daemon', ensureDaemonBinary: vi.fn() });
+    const handshake = deferred<Awaited<ReturnType<typeof establishRpcConnection>>>();
+    estRpc.mockReturnValueOnce(handshake.promise);
+    const stale = makeWatchRpc('stale').connection;
+    const recovered = makeWatchRpc('recovered').connection;
+    const staleClosed = vi.spyOn(stale, 'close');
+    const recoveredClosed = vi.spyOn(recovered, 'close');
+    let current = true;
+    const opening = mgr.startRpcSession(profile, 'work', () => current);
+    await vi.waitFor(() => expect(estRpc).toHaveBeenCalledOnce());
+
+    current = false;
+    mgr.rpcConnection = recovered;
+    handshake.resolve(stale);
+    await opening;
+    expect(mgr.rpcConnection).toBe(recovered);
+    expect(staleClosed).toHaveBeenCalledOnce();
+    expect(recoveredClosed).not.toHaveBeenCalled();
+  });
+
   it('#406 I-1: a reconnect downgrades to SFTP when the daemon is unavailable (does NOT throw into the retry loop)', async () => {
     const ensureDaemonBinary = vi.fn().mockResolvedValue(null);
     const client = { isAlive: vi.fn().mockReturnValue(true) } as unknown as ConstructorParameters<typeof ConnectionManager>[0];
     const mgr = new ConnectionManager(client, { locateDaemonBinary: () => null, ensureDaemonBinary });
-    // reconnectAttempt reads activeProfile; seed an RPC one directly.
-    (mgr as unknown as { activeProfile: SshProfile }).activeProfile = { ...profile, transport: 'rpc' } as SshProfile;
-    const hooks = {
-      swapClient: vi.fn(),
-      prepareListenerForReconnect: vi.fn(),
-      resumeListenerAfterReconnect: vi.fn(),
-    };
-
-    // reconnectAttempt is private — invoke via cast. It must RESOLVE, not
-    // reject: a DaemonUnavailableError on reconnect is caught and the session
-    // continues on SFTP, rather than bubbling to ReconnectManager's retry loop
-    // (which would burn maxRetries and surface a misleading "reconnect failed"
-    // instead of switching to SFTP).
-    await expect(
-      (mgr as unknown as { reconnectAttempt(h: typeof hooks): Promise<void> }).reconnectAttempt(hooks),
-    ).resolves.toBeUndefined();
+    mgr.activeProfile = { ...profile, transport: 'rpc' };
+    mgr.activeRemoteBasePath = 'work';
+    const handoff = vi.fn(async (_transport: AdapterTransport) => {});
+    const onState = vi.fn();
+    vi.useFakeTimers();
+    try {
+      const reconnecting = mgr.startReconnect({ maxRetries: 2, handoff, onState });
+      await vi.runAllTimersAsync();
+      await reconnecting;
+    } finally {
+      vi.useRealTimers();
+    }
 
     expect(ensureDaemonBinary).toHaveBeenCalledTimes(1);
-    expect(mgr.rpcConnection).toBeNull();              // stayed on SFTP
-    expect(hooks.swapClient).toHaveBeenCalledTimes(1); // rebound to the SFTP fs client
+    expect(mgr.rpcConnection).toBeNull();
+    expect(handoff).toHaveBeenCalledExactlyOnceWith({
+      client: expect.any(SftpRemoteFsClient), remoteBasePath: 'work', rpcConnection: null,
+    });
+    expect(onState).toHaveBeenLastCalledWith({ kind: 'recovered' });
+  });
+
+  it('hands off the recovered RPC and waits for watch acquisition before reporting recovery', async () => {
+    const client = Object.assign(makeClient(), { isAlive: () => true });
+    const mgr = new ConnectionManager(client, { locateDaemonBinary: () => '/local/daemon', ensureDaemonBinary: vi.fn() });
+    mgr.activeProfile = { ...profile, transport: 'rpc' };
+    mgr.activeRemoteBasePath = 'work';
+    const call = vi.fn().mockResolvedValue({ exists: true });
+    const rpc = {
+      rpc: { call },
+      info: { version: '0', protocolVersion: 1, capabilities: [], vaultRoot: `${HOME}/work` },
+      close: vi.fn(),
+    } as unknown as NonNullable<typeof mgr.rpcConnection>;
+    estRpc.mockResolvedValueOnce(rpc);
+    const watch = deferred<void>();
+    const handoff = vi.fn((_transport: AdapterTransport) => watch.promise);
+    const onState = vi.fn();
+    vi.useFakeTimers();
+    try {
+      const reconnecting = mgr.startReconnect({ maxRetries: 1, handoff, onState });
+      await vi.runAllTimersAsync();
+      expect(handoff).toHaveBeenCalledExactlyOnceWith({ client: expect.anything(), remoteBasePath: '', rpcConnection: rpc });
+      await expect(handoff.mock.calls[0][0].client.exists('note.md')).resolves.toBe(true);
+      expect(call).toHaveBeenCalledExactlyOnceWith('fs.exists', { path: 'note.md' });
+      expect(onState).not.toHaveBeenCalledWith({ kind: 'recovered' });
+      watch.resolve();
+      await reconnecting;
+      expect(onState).toHaveBeenLastCalledWith({ kind: 'recovered' });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
