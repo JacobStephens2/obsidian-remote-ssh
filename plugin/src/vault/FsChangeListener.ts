@@ -17,12 +17,18 @@ interface WatchFrame {
   action: WatchEventAction;
 }
 
+interface PendingChange {
+  paths: string[];
+  done: Promise<void>;
+}
+
 interface WatchBinding {
   rpc: WatchRpc;
   client: Pick<RemoteFsClient, 'stat'>;
   ready: Promise<void>;
   subscriptionId: string | null;
   pendingFrames: WatchFrame[];
+  pendingChanges: Set<PendingChange>;
   disposeNotification?: () => void;
   disposeClose?: () => void;
 }
@@ -47,6 +53,7 @@ export class FsChangeListener {
       client,
       subscriptionId: null,
       pendingFrames: [],
+      pendingChanges: new Set(),
       ready: Promise.resolve().then(() => this.acquire(binding)),
     };
     this.binding = binding;
@@ -59,6 +66,7 @@ export class FsChangeListener {
     if (!binding) return;
     this.binding = null;
     binding.pendingFrames.length = 0;
+    binding.pendingChanges.clear();
     binding.disposeNotification?.();
     binding.disposeClose?.();
     if (binding.subscriptionId !== null) void this.release(binding, binding.subscriptionId);
@@ -90,14 +98,9 @@ export class FsChangeListener {
 
     binding.subscriptionId = subscriptionId;
     logger.info(`fs.watch subscribed: ${subscriptionId}`);
-    if (binding.pendingFrames.length) void this.drainPendingFrames(binding);
-  }
-
-  private async drainPendingFrames(binding: WatchBinding): Promise<void> {
-    // Keep admitting frames to this buffer during the drain so a newer
-    // delete or rename cannot overtake a buffered metadata read.
-    for (const frame of binding.pendingFrames) await this.applyNotification(binding, frame);
-    binding.pendingFrames.length = 0;
+    const pendingFrames = binding.pendingFrames;
+    binding.pendingFrames = [];
+    for (const frame of pendingFrames) this.applyNotification(binding, frame);
   }
 
   private async release(binding: WatchBinding, subscriptionId: string): Promise<void> {
@@ -122,14 +125,14 @@ export class FsChangeListener {
     // outlast the registry entry that would have suppressed the frame.
     if (!action || this.localOps.isSelfOriginated(action.vaultPath)) return;
     const frame = { params, action };
-    if (binding.subscriptionId === null || binding.pendingFrames.length > 0) {
+    if (binding.subscriptionId === null) {
       binding.pendingFrames.push(frame);
       return;
     }
-    void this.applyNotification(binding, frame);
+    this.applyNotification(binding, frame);
   }
 
-  private async applyNotification(binding: WatchBinding, { params, action }: WatchFrame): Promise<void> {
+  private applyNotification(binding: WatchBinding, { params, action }: WatchFrame): void {
     if (this.binding !== binding || params.subscriptionId !== binding.subscriptionId) return;
 
     try {
@@ -142,10 +145,36 @@ export class FsChangeListener {
           newVaultPath = newAction.vaultPath;
         }
       }
-      await this.applyChange(binding, action.vaultPath, newVaultPath, params.event);
+      this.reflectInOrder(binding, action.vaultPath, newVaultPath, params.event);
     } catch (e) {
       logger.warn(`applyNotification(${params.event}) failed for ${action.vaultPath}: ${errorMessage(e)}`);
     }
+  }
+
+  private reflectInOrder(
+    binding: WatchBinding,
+    path: string,
+    newPath: string | undefined,
+    event: FsChangedParams['event'],
+  ): void {
+    const paths = newPath ? [path, newPath] : [path];
+    const blockers: Promise<void>[] = [];
+    // A delete or rename must wait for earlier metadata on the affected
+    // paths and subtrees. Unrelated paths can reflect independently.
+    for (const pending of binding.pendingChanges) {
+      if (paths.some(path => pending.paths.some(other => pathsOverlap(path, other)))) {
+        blockers.push(pending.done);
+      }
+    }
+    const apply = () => this.applyChange(binding, path, newPath, event);
+    if (!blockers.length && (event === 'deleted' || event === 'renamed')) {
+      void apply();
+      return;
+    }
+    const done = blockers.length ? Promise.all(blockers).then(apply) : apply();
+    const pending = { paths, done };
+    binding.pendingChanges.add(pending);
+    void done.finally(() => binding.pendingChanges.delete(pending));
   }
 
   private async applyChange(
@@ -154,6 +183,7 @@ export class FsChangeListener {
     newPath: string | undefined,
     event: FsChangedParams['event'],
   ): Promise<void> {
+    if (this.binding !== binding) return;
     const span = perfTracer.begin('S.app');
     try {
       switch (event) {
@@ -188,4 +218,8 @@ export class FsChangeListener {
       perfTracer.end(span, { event, path, newPath });
     }
   }
+}
+
+function pathsOverlap(path: string, other: string): boolean {
+  return !path || !other || path === other || path.startsWith(`${other}/`) || other.startsWith(`${path}/`);
 }

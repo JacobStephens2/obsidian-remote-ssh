@@ -152,6 +152,62 @@ describe('FsChangeListener lifecycle', () => {
     expect(files['note.md']).toBeUndefined();
   });
 
+  it('invalidates acknowledged live paths while an early stat is pending', async () => {
+    const { listener, client, cache, dirs } = harness();
+    const rpc = makeWatchRpc();
+    const watch = deferred<{ subscriptionId: string }>();
+    const slowStat = deferred<RemoteStat>();
+    rpc.call.mockReturnValueOnce(watch.promise);
+    client.stat.mockReturnValueOnce(slowStat.promise);
+    const ready = listener.bind(rpc.connection.rpc, client);
+    await Promise.resolve();
+    rpc.notify({ subscriptionId: 'sub-1', event: 'created', path: 'slow.md' });
+    watch.resolve({ subscriptionId: 'sub-1' });
+    await ready;
+    expect(client.stat).toHaveBeenCalledExactlyOnceWith('slow.md');
+
+    cache.put('notes/deleted.md', Buffer.from('stale'), 1);
+    dirs.put('notes', []);
+    try {
+      rpc.notify({ subscriptionId: 'sub-1', event: 'deleted', path: 'notes/deleted.md' });
+      expect(cache.has('notes/deleted.md')).toBe(false);
+      expect(dirs.get('notes')).toBeNull();
+    } finally {
+      listener.unbind();
+      slowStat.resolve(fileStat);
+    }
+  });
+
+  it('reflects an unrelated live delete while buffered metadata is pending', async () => {
+    const { listener, client, files } = harness();
+    const initial = makeWatchRpc('initial');
+    await listener.bind(initial.connection.rpc, client);
+    initial.notify({ subscriptionId: 'initial', event: 'created', path: 'remove.md' });
+    await vi.waitFor(() => expect(files['remove.md']).toBeDefined());
+    listener.unbind();
+
+    const replacement = makeWatchRpc('replacement');
+    const watch = deferred<{ subscriptionId: string }>();
+    const stat = deferred<RemoteStat>();
+    replacement.call.mockReturnValueOnce(watch.promise);
+    client.stat.mockReturnValueOnce(stat.promise);
+    try {
+      const ready = listener.bind(replacement.connection.rpc, client);
+      await Promise.resolve();
+      replacement.notify({ subscriptionId: 'replacement', event: 'created', path: 'pending.md' });
+      watch.resolve({ subscriptionId: 'replacement' });
+      await ready;
+      await vi.waitFor(() => expect(client.stat).toHaveBeenCalledWith('pending.md'));
+
+      replacement.notify({ subscriptionId: 'replacement', event: 'deleted', path: 'remove.md' });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(files['remove.md']).toBeUndefined();
+    } finally {
+      listener.unbind();
+      stat.resolve(fileStat);
+    }
+  });
+
   it.each(['success', 'failure'])('keeps the replacement binding after a late %s', async (outcome) => {
     const { listener, client, files, cache } = harness();
     const first = makeWatchRpc();
