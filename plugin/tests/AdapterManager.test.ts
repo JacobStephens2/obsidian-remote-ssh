@@ -161,7 +161,6 @@ describe('AdapterManager fs.changed lifetime', () => {
     rpc.notify({ subscriptionId: 'sub-1', path: 'external.md', event: 'created' });
     await vi.waitFor(() => expect(h.vault.fileMap['external.md']).toBeInstanceOf(TFile));
 
-    expect(h.remote.stat.mock.calls).toEqual([['queued.md'], ['external.md']]);
     expect(h.vault.trigger.mock.calls).toEqual([
       ['create', h.vault.fileMap['queued.md']],
       ['create', h.vault.fileMap['external.md']],

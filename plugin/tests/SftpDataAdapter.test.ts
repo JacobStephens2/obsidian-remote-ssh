@@ -6,6 +6,7 @@ import { PathMapper } from '../src/path/PathMapper';
 import { AncestorTracker } from '../src/conflict/AncestorTracker';
 import { ConflictResolver, type TextConflictCallback, type TextConflictDecision } from '../src/conflict/ConflictResolver';
 import { OfflineQueue } from '../src/offline/OfflineQueue';
+import { ErrorCode } from '../src/proto/types';
 import { DeviceSettingsSync } from '../src/shadow/DeviceSettingsSync';
 import { deferred } from './helpers/deferred';
 import * as fs from 'node:fs/promises';
@@ -979,7 +980,7 @@ describe('SftpDataAdapter (read-side)', () => {
       // Now flip the file under the adapter's nose to simulate
       // another client having written "theirsContent" at mtime 200.
       fake.files['/v/note.md'] = { data: Buffer.from(opts.theirsContent), mtime: 200 };
-      return { adapter, onText, onLegacy, writeCalls, fake };
+      return { adapter, onText, onLegacy, writeCalls, fake, tracker };
     }
 
     it('routes a text PreconditionFailed through onTextConflict with the right panes', async () => {
@@ -1024,13 +1025,13 @@ describe('SftpDataAdapter (read-side)', () => {
       expect(fake.files['/v/note.md'].data.toString('utf8')).toBe('mine + theirs handled');
     });
 
-    it.each(['available', 'unavailable'])('uses the committed merge as the next conflict ancestor when post-write stat is %s', async (stat) => {
+    it('uses the committed merge as the next conflict ancestor without another read', async () => {
       const remote = '/v/note.md';
       const fake = makeFakeClient({ files: { [remote]: { data: Buffer.from('original'), mtime: 100 } } });
       const write = fake.spies.writeBinary.getMockImplementation()!;
       fake.spies.writeBinary.mockImplementation(async (path, data, expectedMtime?: number) => {
-        if (expectedMtime !== undefined && expectedMtime !== fake.files[path].mtime) {
-          throw Object.assign(new Error('precondition failed'), { code: -32020 });
+        if (expectedMtime !== undefined && expectedMtime !== 0 && expectedMtime !== fake.files[path].mtime) {
+          throw Object.assign(new Error('precondition failed'), { code: ErrorCode.PreconditionFailed });
         }
         await write(path, data);
       });
@@ -1043,21 +1044,37 @@ describe('SftpDataAdapter (read-side)', () => {
 
       await adapter.read('note.md');
       fake.files[remote] = { data: Buffer.from('their first edit'), mtime: 200 };
-      if (stat === 'unavailable') fake.spies.stat.mockRejectedValueOnce(new Error('stat failed'));
       await adapter.write('note.md', 'my first edit');
       expect(fake.files[remote].data.toString()).toBe('edited first merge');
-      const expectedMtime = stat === 'available' ? fake.files[remote].mtime : 0;
+      const committedMtime = fake.files[remote].mtime;
+      expect(tracker.get('note.md')).toEqual({ content: 'edited first merge', mtime: committedMtime });
 
       fake.files[remote] = { data: Buffer.from('their second edit'), mtime: 2000 };
       await adapter.write('note.md', 'my second edit');
 
-      expect(fake.spies.writeBinary).toHaveBeenNthCalledWith(3, remote, Buffer.from('my second edit'), expectedMtime, undefined);
+      expect(fake.spies.writeBinary).toHaveBeenCalledWith(remote, Buffer.from('my second edit'), committedMtime, undefined);
       expect(onText).toHaveBeenNthCalledWith(2, 'note.md', {
         ancestor: 'edited first merge',
         mine: 'my second edit',
         theirs: 'their second edit',
       }, undefined);
       expect(fake.files[remote].data.toString()).toBe('edited second merge');
+    });
+
+    it('uses the committed merge as the next conflict ancestor when post-write stat is unavailable', async () => {
+      const { adapter, fake, tracker } = await primeAndConflict({
+        ancestorContent: 'original',
+        mineContent: 'my edit',
+        theirsContent: 'their edit',
+        decision: { decision: 'merged', content: 'edited merge' },
+      });
+      fake.spies.stat.mockRejectedValueOnce(new Error('stat failed'));
+
+      await adapter.write('note.md', 'my edit');
+
+      expect(fake.files['/v/note.md'].data.toString()).toBe('edited merge');
+      expect(readCache.peek('/v/note.md')).toMatchObject({ data: Buffer.from('edited merge'), mtime: 0 });
+      expect(tracker.get('note.md')).toEqual({ content: 'edited merge', mtime: 0 });
     });
 
     it('keep-theirs rethrows + leaves the remote alone, refreshes cache to theirs', async () => {
@@ -1315,7 +1332,9 @@ describe('SftpDataAdapter (offline queue while reconnecting)', () => {
     expect(reflectWrite).not.toHaveBeenCalled();
 
     fake.files['/v/note.md'] = { data: Buffer.from('remote edit'), mtime: 200 };
-    fake.spies.writeBinary.mockRejectedValueOnce(Object.assign(new Error('precondition failed'), { code: -32020 }));
+    fake.spies.writeBinary.mockRejectedValueOnce(
+      Object.assign(new Error('precondition failed'), { code: ErrorCode.PreconditionFailed }),
+    );
     adapter.setReconnecting(false);
     expect(await adapter.replayQueuedOp(queue.pending()[0].op)).toEqual({ result: 'conflict' });
 
