@@ -7,6 +7,7 @@ import * as obsidian from './__mocks__/obsidian';
 import { createAdapterManagerHarness as harness, TFile, cleanup } from './helpers/adapterManager';
 import { deferred } from './helpers/deferred';
 import { fileStat, makeWatchRpc } from './helpers/watchRpc';
+import { OfflineQueue } from '../src/offline/OfflineQueue';
 
 describe('AdapterManager fs.changed lifetime', () => {
   it('makes one best-effort watch attempt when patch installation races recovery', async () => {
@@ -140,6 +141,32 @@ describe('AdapterManager fs.changed lifetime', () => {
     expect(rpc.call.mock.calls.map(([method]) => method)).toEqual(['fs.watch', 'fs.unwatch']);
   });
 
+  it('suppresses the RPC echo received while a replayed write is being reflected', async () => {
+    const h = harness({}, false);
+    const rpc = makeWatchRpc();
+    h.conn.rpcConnection = rpc.connection;
+    expect(await h.mgr.patch()).toBe(true);
+    const run = {};
+    h.mgr.pauseForReconnect(run);
+    await h.mgr.dataAdapter!.write('queued.md', 'offline edit');
+    expect(h.remote.writeBinary).not.toHaveBeenCalled();
+    expect(h.vault.trigger).not.toHaveBeenCalled();
+    await h.mgr.handoffReconnect(run, h.conn.getAdapterTransport());
+    expect(h.mgr.finishReconnect(run)).toBe(true);
+
+    h.vault.trigger.mockImplementationOnce(() => {
+      rpc.notify({ subscriptionId: 'sub-1', path: 'queued.md', event: 'modified' });
+    });
+    await h.mgr.replayOfflineQueue('after-reconnect');
+    rpc.notify({ subscriptionId: 'sub-1', path: 'external.md', event: 'created' });
+    await vi.waitFor(() => expect(h.vault.fileMap['external.md']).toBeInstanceOf(TFile));
+
+    expect(h.vault.trigger.mock.calls).toEqual([
+      ['create', h.vault.fileMap['queued.md']],
+      ['create', h.vault.fileMap['external.md']],
+    ]);
+  });
+
   it.each(['before', 'after'])('uses only the recovered RPC when installation finishes %s handoff', async (install) => {
     const entered = deferred<void>();
     const resume = deferred<void>();
@@ -193,6 +220,35 @@ describe('AdapterManager fs.changed lifetime', () => {
 });
 
 describe('AdapterManager filesystem lifetime', () => {
+  it('publishes persisted text and binary writes in the SFTP shadow vault', async () => {
+    const h = harness({}, false);
+    const files = new Map([['/remote/note.md', Buffer.from('warm')]]);
+    h.remote.writeBinary.mockImplementation(async (remote, bytes) => { files.set(remote, Buffer.from(bytes)); });
+    const queue = await OfflineQueue.open(path.join(h.root, '.custom', 'plugins', 'remote-ssh', 'queue'));
+    const text = Buffer.from('queued note');
+    const binary = Buffer.from([0, 128, 255]);
+    await queue.enqueue({ kind: 'write', path: 'note.md', contentBase64: text.toString('base64'), expectedMtime: 1000 });
+    await queue.enqueue({ kind: 'writeBinary', path: 'blob.bin', contentBase64: binary.toString('base64') });
+
+    expect(await h.mgr.patch()).toBe(true);
+    const run = {};
+    h.mgr.pauseForReconnect(run);
+    await h.mgr.handoffReconnect(run, h.conn.getAdapterTransport());
+    expect(h.mgr.finishReconnect(run)).toBe(true);
+    await h.mgr.replayOfflineQueue('after-reconnect');
+
+    expect(files.get('/remote/note.md')).toEqual(text);
+    expect(files.get('/remote/blob.bin')).toEqual(binary);
+    expect(h.vault.fileMap['blob.bin']).toBeInstanceOf(TFile);
+    expect(h.vault.trigger.mock.calls).toEqual([
+      ['modify', h.vault.fileMap['note.md']],
+      ['create', h.vault.fileMap['blob.bin']],
+    ]);
+    await h.mgr.replayOfflineQueue('after-reconnect');
+    expect(h.remote.writeBinary).toHaveBeenCalledTimes(2);
+    expect(h.vault.trigger).toHaveBeenCalledTimes(2);
+  });
+
   it('does not let an interrupted queue open replace the live queue', async () => {
     let release!: () => void;
     let entered!: () => void;

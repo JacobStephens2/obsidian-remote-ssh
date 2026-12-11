@@ -114,10 +114,8 @@ export class SftpDataAdapter {
      */
     private conflictResolver: ConflictResolver | null = null,
     /**
-     * Optional snapshot store: every text read remembers its
-     * (content, mtime) here, and a subsequent `PreconditionFailed`
-     * write pulls the ancestor out so the 3-way merge UI has all
-     * three panes to show. Per-session, never persisted.
+     * Optional per-session snapshot store. Text reads and committed
+     * writes refresh the ancestor used by the 3-way merge UI.
      */
     private ancestorTracker: AncestorTracker | null = null,
     /**
@@ -341,13 +339,9 @@ export class SftpDataAdapter {
    * Explorer, MetadataCache and open editor tabs follow a title-bar
    * rename (etc.) instead of staying bound to the stale `TFile`.
    *
-   * Null by default and wired via `setWriterReflector` rather than a
-   * constructor arg: the adapter is constructed before
-   * `AdapterManager` knows which transport is active, and the
-   * reflector is only meaningful for the SFTP transport (RPC recovers
-   * via the `FsChangeListener` daemon echo, so wiring both would
-   * double-fire). When null, every reflect call is a no-op — the
-   * legacy behaviour, so non-shadow callers are unaffected.
+   * AdapterManager wires the reflector for the patched lifetime across
+   * transport changes. SFTP needs it to see its own writes, and RPC
+   * uses it together with the echo filter to avoid duplicate events.
    */
   private writerReflector: WriterReflector | null = null;
 
@@ -359,8 +353,8 @@ export class SftpDataAdapter {
    * Echo-dedup registry (#341, RPC). When set, every applied local
    * mutation records its path(s) here so the RPC `FsChangeListener`
    * drops the daemon's `fs.watch` echo of our own op instead of
-   * firing a second `vault.trigger`. Null on the SFTP transport
-   * (no daemon, no echo) — recording is then a harmless no-op.
+   * firing a second `vault.trigger`. The same registry survives a
+   * reconnect that switches transports.
    */
   private localOpRegistry: LocalOpRegistry | null = null;
 
@@ -400,9 +394,9 @@ export class SftpDataAdapter {
    * Post-success bookkeeping for a local mutation that actually hit
    * the remote: (1) record the affected path(s) so the RPC echo of
    * our own op is de-duped, then (2) reflect it into the writer's
-   * vault model. Order matters — the record is synchronous and must
-   * land before the daemon's later echo can arrive. Both steps are
-   * best-effort and never surface to the editor as a write failure.
+   * vault model. Record synchronously before firing vault events so
+   * echoes that arrive during or after reflection are filtered.
+   * Reflection is best effort after the remote write has landed.
    *
    * `echoPaths` is what the daemon's `fs.changed` frame will name
    * (rename echoes both old + new, possibly as separate events).
@@ -578,13 +572,6 @@ export class SftpDataAdapter {
         return;
       }
       await this.writeBuffer(normalizedPath, Buffer.from(data, 'utf8'), true);
-      // After a successful text write, the file we just wrote IS the
-      // new ancestor for any later edit cycle.
-      if (this.ancestorTracker) {
-        const cached = this.readCache.peek(this.toRemote(normalizedPath));
-        this.ancestorTracker.remember(normalizedPath, data, cached?.mtime ?? 0);
-      }
-      this.applied([normalizedPath], r => r.reflectWrite(normalizedPath));
     } finally {
       perfTracer.end(__t1, { op: 'write', path: normalizedPath, bytes: data.length });
     }
@@ -598,14 +585,11 @@ export class SftpDataAdapter {
       checkConnected,
       validateMerge: (content) => { JSON.parse(content); },
     };
-    const { committed, mtime } = await this.writeBuffer(
+    const committed = await this.writeBuffer(
       normalizedPath, Buffer.from(data, 'utf8'), true, { request, mirrorConfig: false },
     );
     checkConnected();
-    const text = committed.toString('utf8');
-    this.ancestorTracker?.remember(normalizedPath, text, mtime);
-    this.applied([normalizedPath], r => r.reflectWrite(normalizedPath));
-    return text;
+    return committed.toString('utf8');
   }
 
   async writeBinary(normalizedPath: string, data: ArrayBuffer, _options?: DataWriteOptions): Promise<void> {
@@ -616,7 +600,6 @@ export class SftpDataAdapter {
         return;
       }
       await this.writeBuffer(normalizedPath, Buffer.from(data), false);
-      this.applied([normalizedPath], r => r.reflectWrite(normalizedPath));
     } finally {
       perfTracer.end(__t1, { op: 'writeBinary', path: normalizedPath, bytes: data.byteLength });
     }
@@ -661,10 +644,6 @@ export class SftpDataAdapter {
       catch { existing = Buffer.alloc(0); }
       const merged = Buffer.concat([existing, Buffer.from(data)]);
       await this.writeBuffer(normalizedPath, merged, false);
-      // appendBinary writes through writeBuffer directly (not via
-      // this.write/writeBinary), so it must reflect itself or the
-      // writer's model misses binary appends (#341).
-      this.applied([normalizedPath], r => r.reflectWrite(normalizedPath));
       void options;
     } finally {
       perfTracer.end(__t1, { op: 'appendBinary', path: normalizedPath, bytes: data.byteLength });
@@ -1034,33 +1013,6 @@ export class SftpDataAdapter {
   }
 
   /**
-   * Atomic-on-the-server write through SftpClient (tmp+rename). Ensures
-   * the parent directory exists, then refreshes the read cache with the
-   * just-written content using the freshly-read mtime.
-   *
-   * When the adapter has a recent ReadCache entry for this path, the
-   * cached mtime is sent as `expectedMtime` so the server rejects the
-   * write if another client wrote in between. On rejection the
-   * conflict-resolution stack runs:
-   *
-   *   1. If `isText` AND we have an ancestor snapshot AND a 3-way
-   *      callback, present `(ancestor, mine, theirs)` to the user.
-   *      Their decision either clobbers, replaces with theirs,
-   *      writes a hand-merged version, or cancels.
-   *   2. Else, fall back to the legacy `onWriteConflict` (overwrite
-   *      or cancel) — used by binary writes and by text writes that
-   *      have no ancestor (e.g. write-without-prior-read).
-   *   3. Else, rethrow the precondition error.
-   *
-   * `data` may be reassigned in the merged-decision branch so the
-   * post-write cache update reflects what actually landed on disk.
-   *
-   * `expectedMtime` lets the offline-queue replayer
-   * (E2-β.3) feed in the mtime captured at *enqueue* time rather
-   * than whatever the cache holds now (which is the synthetic
-   * mtime from the offline cache update).
-   */
-  /**
    * Mirror a successful `<configDir>/**` write onto the LOCAL shadow disk
    * (#342 / #429 — "plugin settings are not kept after restarting the vault").
    *
@@ -1141,13 +1093,19 @@ export class SftpDataAdapter {
     }
   }
 
+  /**
+   * Commit and publish content for both live writes and offline replay.
+   * Replay can supply the pre-edit mtime because the cache may hold a
+   * synthetic mtime from enqueue. After conflict resolution, the cache
+   * and text ancestor share the acknowledged bytes and post-write mtime.
+   */
   private async writeBuffer(
     normalizedPath: string,
     data: Buffer,
     isText: boolean,
     { expectedMtime: override, request, mirrorConfig = true }:
       { expectedMtime?: number; request?: ConnectedWriteRequest; mirrorConfig?: boolean } = {},
-  ): Promise<{ committed: Buffer; mtime: number }> {
+  ): Promise<Buffer> {
     const checkConnected = request?.checkConnected;
     checkConnected?.();
     const { client } = this;
@@ -1194,7 +1152,10 @@ export class SftpDataAdapter {
     checkConnected?.();
     this.cacheRemoteBytes(normalizedPath, remote, writtenData, mtime);
     this.dirCache.invalidate(parent);
-    return { committed: writtenData, mtime };
+    checkConnected?.();
+    if (isText) this.ancestorTracker?.remember(normalizedPath, writtenData.toString('utf8'), mtime);
+    this.applied([normalizedPath], r => r.reflectWrite(normalizedPath));
+    return writtenData;
   }
 
   private connectedGuard(signal: AbortSignal): () => void {
