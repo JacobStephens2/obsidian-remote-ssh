@@ -60,7 +60,7 @@ export function createAdapterManagerHarness(settings = {}, eligible = true, file
   const remote = {
     stat: vi.fn(async (_path: string) => fileStat),
     readBinary: vi.fn(async () => Buffer.from('warm')),
-    writeBinary: vi.fn(async () => {}), mkdirp: vi.fn(async () => {}),
+    writeBinary: vi.fn(async (_path: string, _data: Buffer) => {}), mkdirp: vi.fn(async () => {}),
     remove: vi.fn(async () => {}), exists: vi.fn(async () => true),
   };
   const conn = {

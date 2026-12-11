@@ -4,7 +4,7 @@ import { ReadCache } from '../src/cache/ReadCache';
 import { DirCache } from '../src/cache/DirCache';
 import { PathMapper } from '../src/path/PathMapper';
 import { AncestorTracker } from '../src/conflict/AncestorTracker';
-import { ConflictResolver, type TextConflictDecision } from '../src/conflict/ConflictResolver';
+import { ConflictResolver, type TextConflictCallback, type TextConflictDecision } from '../src/conflict/ConflictResolver';
 import { OfflineQueue } from '../src/offline/OfflineQueue';
 import { DeviceSettingsSync } from '../src/shadow/DeviceSettingsSync';
 import { deferred } from './helpers/deferred';
@@ -1024,6 +1024,42 @@ describe('SftpDataAdapter (read-side)', () => {
       expect(fake.files['/v/note.md'].data.toString('utf8')).toBe('mine + theirs handled');
     });
 
+    it.each(['available', 'unavailable'])('uses the committed merge as the next conflict ancestor when post-write stat is %s', async (stat) => {
+      const remote = '/v/note.md';
+      const fake = makeFakeClient({ files: { [remote]: { data: Buffer.from('original'), mtime: 100 } } });
+      const write = fake.spies.writeBinary.getMockImplementation()!;
+      fake.spies.writeBinary.mockImplementation(async (path, data, expectedMtime?: number) => {
+        if (expectedMtime !== undefined && expectedMtime !== fake.files[path].mtime) {
+          throw Object.assign(new Error('precondition failed'), { code: -32020 });
+        }
+        await write(path, data);
+      });
+      const onText = vi.fn<TextConflictCallback>()
+        .mockResolvedValueOnce({ decision: 'merged', content: 'edited first merge' })
+        .mockResolvedValueOnce({ decision: 'merged', content: 'edited second merge' });
+      const tracker = new AncestorTracker();
+      const resolver = new ConflictResolver(fake.client, readCache, tracker, onText, null);
+      const adapter = new SftpDataAdapter(fake.client, '/v', readCache, dirCache, 'v', null, null, resolver, tracker);
+
+      await adapter.read('note.md');
+      fake.files[remote] = { data: Buffer.from('their first edit'), mtime: 200 };
+      if (stat === 'unavailable') fake.spies.stat.mockRejectedValueOnce(new Error('stat failed'));
+      await adapter.write('note.md', 'my first edit');
+      expect(fake.files[remote].data.toString()).toBe('edited first merge');
+      const expectedMtime = stat === 'available' ? fake.files[remote].mtime : 0;
+
+      fake.files[remote] = { data: Buffer.from('their second edit'), mtime: 2000 };
+      await adapter.write('note.md', 'my second edit');
+
+      expect(fake.spies.writeBinary).toHaveBeenNthCalledWith(3, remote, Buffer.from('my second edit'), expectedMtime, undefined);
+      expect(onText).toHaveBeenNthCalledWith(2, 'note.md', {
+        ancestor: 'edited first merge',
+        mine: 'my second edit',
+        theirs: 'their second edit',
+      }, undefined);
+      expect(fake.files[remote].data.toString()).toBe('edited second merge');
+    });
+
     it('keep-theirs rethrows + leaves the remote alone, refreshes cache to theirs', async () => {
       const { adapter, writeCalls, fake } = await primeAndConflict({
         ancestorContent: 'v0',
@@ -1233,21 +1269,67 @@ describe('SftpDataAdapter (offline queue while reconnecting)', () => {
 
   // ─── replayQueuedOp (E2-β.3 entry point used by QueueReplayer) ─────────
 
-  it('replayQueuedOp(write) honours the queued expectedMtime, not the cached one', async () => {
+  it.each([
+    { queuedMtime: 42, expected: 42 },
+    { queuedMtime: undefined, expected: 100 },
+  ])('replayQueuedOp(write) uses mtime $expected when the queued mtime is $queuedMtime', async ({ queuedMtime, expected }) => {
     const fake = makeFakeClient({
       files: { '/v/a.md': { data: Buffer.from('initial'), mtime: 100 } },
     });
     const adapter = makeAdapterWithQueue({ client: fake.client });
-    // Replay scenario: caller passes the mtime captured at enqueue
-    // time. We assert the spy received it as expectedMtime.
+    await adapter.read('a.md');
     const result = await adapter.replayQueuedOp({
       kind: 'write',
       path: 'a.md',
       contentBase64: Buffer.from('replayed', 'utf8').toString('base64'),
-      expectedMtime: 42,
+      expectedMtime: queuedMtime,
     });
     expect(result).toEqual({ result: 'ok' });
-    expect(fake.spies.writeBinary).toHaveBeenCalledWith('/v/a.md', expect.any(Buffer), 42, undefined);
+    expect(fake.spies.writeBinary).toHaveBeenCalledWith('/v/a.md', expect.any(Buffer), expected, undefined);
+  });
+
+  it.each([
+    { kind: 'append' as const, initial: Buffer.from('first\n'), tail: Buffer.from('second\n'), expected: Buffer.from('first\nsecond\n') },
+    { kind: 'appendBinary' as const, initial: Buffer.from([0, 128]), tail: Buffer.from([255]), expected: Buffer.from([0, 128, 255]) },
+  ])('replays a legacy $kind entry by appending the queued bytes', async ({ kind, initial, tail, expected }) => {
+    const fake = makeFakeClient({ files: { '/v/log': { data: initial, mtime: 100 } } });
+    const adapter = makeAdapterWithQueue({ client: fake.client });
+    await queue.enqueue({ kind, path: 'log', contentBase64: tail.toString('base64') });
+    const persisted = await OfflineQueue.open(tmpDir);
+
+    expect(await adapter.replayQueuedOp(persisted.pending()[0].op)).toEqual({ result: 'ok' });
+    expect(fake.files['/v/log'].data).toEqual(expected);
+  });
+
+  it.each(['cancel', 'keep-theirs'] as const)('does not publish a queued write when the conflict decision is %s', async (decision) => {
+    const fake = makeFakeClient({ files: { '/v/note.md': { data: Buffer.from('original'), mtime: 100 } } });
+    const tracker = new AncestorTracker();
+    const onText = vi.fn<TextConflictCallback>().mockResolvedValue({ decision });
+    const resolver = new ConflictResolver(fake.client, readCache, tracker, onText, null);
+    const adapter = new SftpDataAdapter(fake.client, '/v', readCache, dirCache, 'v', null, null, resolver, tracker, queue);
+    const reflectWrite = vi.fn();
+    adapter.setWriterReflector({ reflectWrite, reflectMkdir: vi.fn(), reflectRename: vi.fn(), reflectRemove: vi.fn() });
+    await adapter.read('note.md');
+    adapter.setReconnecting(true);
+    await adapter.write('note.md', 'offline edit');
+    expect(reflectWrite).not.toHaveBeenCalled();
+
+    fake.files['/v/note.md'] = { data: Buffer.from('remote edit'), mtime: 200 };
+    fake.spies.writeBinary.mockRejectedValueOnce(Object.assign(new Error('precondition failed'), { code: -32020 }));
+    adapter.setReconnecting(false);
+    expect(await adapter.replayQueuedOp(queue.pending()[0].op)).toEqual({ result: 'conflict' });
+
+    expect(onText).toHaveBeenCalledExactlyOnceWith('note.md', {
+      ancestor: 'original', mine: 'offline edit', theirs: 'remote edit',
+    }, undefined);
+    expect(fake.files['/v/note.md'].data.toString()).toBe('remote edit');
+    expect(fake.spies.writeBinary).toHaveBeenCalledTimes(1);
+    expect(reflectWrite).not.toHaveBeenCalled();
+    if (decision === 'keep-theirs') {
+      fake.spies.readBinary.mockClear();
+      expect(await adapter.read('note.md')).toBe('remote edit');
+      expect(fake.spies.readBinary).not.toHaveBeenCalled();
+    }
   });
 
   it('replayQueuedOp returns conflict on PreconditionFailed without an ancestor', async () => {
