@@ -224,7 +224,19 @@ jobs:
           set -euo pipefail
           for f in obsidian-remote-server-* daemon-manifest.json; do
             echo "Signing $f"
-            cosign sign-blob --yes --bundle "$f.bundle" "$f"
+            # Transient Rekor upload errors can outlast Cosign's HTTP retries.
+            for attempt in 1 2 3 4; do
+              if cosign sign-blob --yes --bundle "$f.bundle" "$f"; then
+                break
+              fi
+              if (( attempt == 4 )); then
+                echo "::error::Signing $f failed after $attempt attempts."
+                exit 1
+              fi
+              delay=$((10 * attempt))
+              echo "::warning::Signing $f failed on attempt $attempt. Retrying in ${delay}s."
+              sleep "$delay"
+            done
           done
           ls -1
 
@@ -287,7 +299,7 @@ jobs:
           SIZE=$(stat -c%s main.js)
           KB=$(( SIZE / 1024 ))
           echo "Bundle: ${KB} KB"
-          if [ $SIZE -gt 921600 ]; then
+          if [ "$SIZE" -gt 921600 ]; then
             echo "::error::Bundle ${KB} KB exceeds 900 KB limit"
             exit 1
           fi
