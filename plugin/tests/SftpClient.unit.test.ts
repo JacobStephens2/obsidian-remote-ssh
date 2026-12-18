@@ -1,6 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { SFTPWrapper, Stats } from 'ssh2';
 import { SftpClient } from '../src/ssh/SftpClient';
+import { SftpDataAdapter } from '../src/adapter/SftpDataAdapter';
+import { SftpRemoteFsClient } from '../src/adapter/SftpRemoteFsClient';
+import { DirCache } from '../src/cache/DirCache';
+import { ReadCache } from '../src/cache/ReadCache';
+import { BulkWalker } from '../src/vault/BulkWalker';
 import type { AuthResolver } from '../src/ssh/AuthResolver';
 import type { HostKeyStore } from '../src/ssh/HostKeyStore';
 
@@ -369,7 +374,7 @@ describe('SftpClient.writeBinary() — atomic write', () => {
     expect(replacement.rename).not.toHaveBeenCalled();
     expect(replacement.unlink).not.toHaveBeenCalled();
     const [abandoned] = staged;
-    expect(abandoned).toMatch(/config\/app\.json\..+\.rsh_tmp$/);
+    expect(abandoned).toMatch(/config\/\.rsh-write-.+\.tmp$/);
 
     replacement.unlink.mockImplementation((file: string, cb: (error: null) => void) => {
       staged.delete(file);
@@ -382,6 +387,45 @@ describe('SftpClient.writeBinary() — atomic write', () => {
     expect(replacement.unlink).toHaveBeenCalledWith(abandoned, expect.any(Function));
     expect(replacement.unlink).toHaveBeenCalledBefore(replacement.rename);
     expect([...staged]).toEqual([]);
+  });
+
+  it('keeps an interrupted SFTP replay stage out of the recovered vault tree', async () => {
+    const sut = makeSut();
+    const sftp = makeSftp();
+    const files = new Set(['/vault/note.md']);
+    let uploaded!: (reply: () => void) => void;
+    const uploadStarted = new Promise<() => void>(resolve => { uploaded = resolve; });
+    sftp.stat.mockImplementation((_path: string, done: (error: null, stats: Stats) => void) => {
+      done(null, fakeStats({ dir: true }));
+    });
+    sftp.writeFile.mockImplementation((path: string, _data: Buffer, done: (error: null) => void) => {
+      files.add(path);
+      uploaded(() => done(null));
+    });
+    sftp.unlink.mockImplementation((path: string, done: (error: null) => void) => {
+      files.delete(path);
+      done(null);
+    });
+    sftp.readdir.mockImplementation((_path: string, done: (error: null, entries: unknown[]) => void) => {
+      done(null, [...files].map(path => ({ filename: path.split('/').pop(), attrs: fakeStats() })));
+    });
+    wire(sut, sftp);
+    const makeAdapter = () => new SftpDataAdapter(
+      new SftpRemoteFsClient(sut), '/vault', new ReadCache({ maxBytes: 1024 }), new DirCache(), 'test',
+    );
+    const controller = new AbortController();
+    const replay = makeAdapter().replayQueuedOp(
+      { kind: 'write', path: 'note.md', contentBase64: Buffer.from('queued').toString('base64') },
+      controller.signal,
+    );
+    const acknowledgeUpload = await uploadStarted;
+    controller.abort();
+    acknowledgeUpload();
+    expect(await replay).toMatchObject({ result: 'error' });
+
+    expect((await sut.list('/vault')).map(entry => entry.name)).toEqual(['note.md']);
+    const walk = await new BulkWalker({ adapter: makeAdapter() }).walk();
+    expect(walk.entries.map(entry => entry.path)).toEqual(['note.md']);
   });
 
   it('success: calls writeFile on tmp path then rename to final path', async () => {
@@ -628,6 +672,22 @@ describe('SftpClient.mkdirp()', () => {
 // ─── copy ────────────────────────────────────────────────────────────────────
 
 describe('SftpClient.copy()', () => {
+  it('stops after downloading the source if the transport was retired', async () => {
+    const sut = makeSut();
+    const sftp = makeSftp();
+    const controller = new AbortController();
+    sftp.readFile.mockImplementation((_path: string, cb: (error: null, data: Buffer) => void) => {
+      controller.abort();
+      cb(null, Buffer.from('source'));
+    });
+    wire(sut, sftp);
+
+    await expect(sut.copy('src.md', 'dst.md', () => controller.signal.throwIfAborted()))
+      .rejects.toMatchObject({ name: 'AbortError' });
+    expect(sftp.writeFile).not.toHaveBeenCalled();
+    expect(sftp.rename).not.toHaveBeenCalled();
+  });
+
   it('reads source then writes to destination', async () => {
     const sut    = makeSut();
     const sftp   = makeSftp();
@@ -710,6 +770,25 @@ describe('SftpClient.listRecursive()', () => {
 // ─── rmdir ───────────────────────────────────────────────────────────────────
 
 describe('SftpClient.rmdir()', () => {
+  it('stops a recursive removal after the current file when the transport retires', async () => {
+    const sut = makeSut();
+    const sftp = makeSftp();
+    const controller = new AbortController();
+    sftp.readdir.mockImplementation((_path: string, cb: (error: null, entries: { filename: string; attrs: Stats }[]) => void) => cb(null, [
+      { filename: 'first.md', attrs: fakeStats() }, { filename: 'second.md', attrs: fakeStats() },
+    ]));
+    sftp.unlink.mockImplementation((_path: string, cb: (error: null) => void) => {
+      controller.abort();
+      cb(null);
+    });
+    wire(sut, sftp);
+
+    await expect(sut.rmdir('/vault', true, () => controller.signal.throwIfAborted()))
+      .rejects.toMatchObject({ name: 'AbortError' });
+    expect(sftp.unlink).toHaveBeenCalledExactlyOnceWith('/vault/first.md', expect.any(Function));
+    expect(sftp.rmdir).not.toHaveBeenCalled();
+  });
+
   it('non-recursive: calls sftp.rmdir directly', async () => {
     const sut  = makeSut();
     const sftp = makeSftp();
@@ -749,6 +828,25 @@ describe('SftpClient.rmdir()', () => {
     );
     expect(rmdirCalls).toContain('/vault/sub');
     expect(rmdirCalls[rmdirCalls.length - 1]).toBe('/vault');
+  });
+});
+
+it('preserves real SFTP entries that resemble replay stage names', async () => {
+  const client = makeSut();
+  const sftp = makeSftp();
+  sftp.readdir.mockImplementation((_path, reply) => reply(null, [
+    { filename: '.rsh-write-report.tmp', attrs: fakeStats() },
+    { filename: '.rsh-write-123e4567-e89b-42d3-a456-426614174000.tmp', attrs: fakeStats({ dir: true }) },
+    { filename: '.rsh-write-123e4567-e89b-42d3-a456-426614174001.tmp', attrs: fakeStats() },
+  ]));
+  wire(client, sftp);
+
+  const adapter = new SftpDataAdapter(
+    new SftpRemoteFsClient(client), '/vault', new ReadCache({ maxBytes: 1024 }), new DirCache(), 'test',
+  );
+  expect(await adapter.list('')).toEqual({
+    files: ['.rsh-write-report.tmp'],
+    folders: ['.rsh-write-123e4567-e89b-42d3-a456-426614174000.tmp'],
   });
 });
 

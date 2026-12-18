@@ -1,15 +1,28 @@
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { OfflineQueue, type QueuedOp } from '../src/offline/OfflineQueue';
 import { QueueReplayer, type ReplayTarget } from '../src/offline/QueueReplayer';
+import { deferred } from './helpers/deferred';
+
+const tempDirs: string[] = [];
+afterEach(async () => {
+  await Promise.all(tempDirs.splice(0).map(dir => fs.rm(dir, { recursive: true, force: true })));
+});
 
 async function tempQueue(label: string, ops: QueuedOp[] = []): Promise<OfflineQueue> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), `remote-ssh-replayer-${label}-`));
+  tempDirs.push(dir);
   const q = await OfflineQueue.open(dir);
   for (const op of ops) await q.enqueue(op);
   return q;
+}
+
+function drain(queue: OfflineQueue, target: ReplayTarget) {
+  const replayer = new QueueReplayer(queue);
+  replayer.bind(target);
+  return replayer.run();
 }
 
 function textWrite(p: string, content: string): QueuedOp {
@@ -42,7 +55,7 @@ describe('QueueReplayer', () => {
   it('drains an empty queue without calling the target', async () => {
     const q = await tempQueue('empty');
     const { target, calls } = makeTarget([]);
-    const report = await new QueueReplayer(q, target).run();
+    const report = await drain(q, target);
     expect(report).toEqual({ drained: 0, conflicts: 0, errors: [] });
     expect(calls).toHaveLength(0);
   });
@@ -56,7 +69,7 @@ describe('QueueReplayer', () => {
     const { target, calls } = makeTarget([
       { result: 'ok' }, { result: 'ok' }, { result: 'ok' },
     ]);
-    const report = await new QueueReplayer(q, target).run();
+    const report = await drain(q, target);
     expect(report.drained).toBe(3);
     expect(report.conflicts).toBe(0);
     expect(report.errors).toEqual([]);
@@ -75,7 +88,7 @@ describe('QueueReplayer', () => {
       { result: 'conflict' }, // user picked keep-theirs
       { result: 'ok' },
     ]);
-    const report = await new QueueReplayer(q, target).run();
+    const report = await drain(q, target);
     expect(report.drained).toBe(1);
     expect(report.conflicts).toBe(1);
     expect(q.pending()).toEqual([]);
@@ -94,7 +107,7 @@ describe('QueueReplayer', () => {
       { result: 'error', message: 'connection reset' },
       { result: 'ok' }, // never reached
     ]);
-    const report = await new QueueReplayer(q, target).run();
+    const report = await drain(q, target);
     expect(report.drained).toBe(1);
     expect(report.errors).toEqual([{ id: expect.any(Number), message: 'connection reset' }]);
     expect(calls).toHaveLength(2); // 'c.md' never attempted
@@ -112,7 +125,7 @@ describe('QueueReplayer', () => {
     const target: ReplayTarget = {
       async replayQueuedOp() { throw new Error('disk fire'); },
     };
-    const report = await new QueueReplayer(q, target).run();
+    const report = await drain(q, target);
     expect(report.errors).toEqual([{ id: expect.any(Number), message: 'disk fire' }]);
     expect(report.drained).toBe(0);
     expect(q.pending()).toHaveLength(2);
@@ -126,18 +139,21 @@ describe('QueueReplayer', () => {
       textWrite('b.md', 'two'),
       textWrite('c.md', 'three'),
     ]);
+    const replayer = new QueueReplayer(q);
     // First attempt: 'a' ok, 'b' errors → stop.
     const first = makeTarget([
       { result: 'ok' },
       { result: 'error', message: 'transient' },
     ]);
-    const r1 = await new QueueReplayer(q, first.target).run();
+    replayer.bind(first.target);
+    const r1 = await replayer.run();
     expect(r1.drained).toBe(1);
     expect(q.pending()).toHaveLength(2);
 
     // Second attempt: 'b' ok, 'c' ok.
     const second = makeTarget([{ result: 'ok' }, { result: 'ok' }]);
-    const r2 = await new QueueReplayer(q, second.target).run();
+    replayer.bind(second.target);
+    const r2 = await replayer.run();
     expect(r2.drained).toBe(2);
     expect(q.pending()).toEqual([]);
     expect(second.calls.map(o => (o as { path: string }).path)).toEqual(['b.md', 'c.md']);
@@ -160,7 +176,32 @@ describe('QueueReplayer', () => {
     ];
     const q = await tempQueue('kinds', allKinds);
     const { target, calls } = makeTarget(allKinds.map(() => ({ result: 'ok' as const })));
-    await new QueueReplayer(q, target).run();
+    await drain(q, target);
     expect(calls).toEqual(allKinds);
+  });
+
+  it('reads the live FIFO after discard and enqueue during a remote write', async () => {
+    const first = textWrite('first.md', 'in flight');
+    const fresh = textWrite('fresh.md', 'new edit');
+    const queue = await tempQueue('discard', [first, textWrite('discarded.md', 'discard me')]);
+    const entered = deferred<void>();
+    const ack = deferred<void>();
+    const target = { replayQueuedOp: vi.fn<ReplayTarget['replayQueuedOp']>(async () => ({ result: 'ok' })) };
+    target.replayQueuedOp.mockImplementationOnce(async () => {
+      entered.resolve();
+      await ack.promise;
+      return { result: 'ok' };
+    });
+    const replay = drain(queue, target);
+    await entered.promise;
+    try {
+      await queue.clear();
+      await queue.enqueue(fresh);
+    } finally {
+      ack.resolve();
+      await replay;
+    }
+    expect(target.replayQueuedOp.mock.calls.map(([op]) => op)).toEqual([first, fresh]);
+    expect(queue.pending()).toEqual([]);
   });
 });

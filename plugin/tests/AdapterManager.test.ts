@@ -220,6 +220,222 @@ describe('AdapterManager fs.changed lifetime', () => {
 });
 
 describe('AdapterManager filesystem lifetime', () => {
+  it('shares one legacy append and writer event between overlapping replay requests', async () => {
+    const h = harness({}, false);
+    obsidian.clearNotices();
+    const queueDir = path.join(h.root, '.custom', 'plugins', 'remote-ssh', 'queue');
+    const queue = await OfflineQueue.open(queueDir);
+    await queue.enqueue({ kind: 'append', path: 'note.md', contentBase64: Buffer.from('!').toString('base64') });
+    let content = Buffer.from('warm');
+    const started = deferred<void>();
+    const ack = deferred<void>();
+    h.remote.readBinary.mockImplementation(async () => content);
+    h.remote.stat.mockImplementation(async () => ({ ...fileStat, size: content.length }));
+    h.remote.writeBinary.mockImplementation(async (_remote, data) => {
+      content = data;
+      started.resolve();
+      await ack.promise;
+    });
+
+    expect(await h.mgr.patch()).toBe(true);
+    const connect = h.mgr.replayOfflineQueue('after-connect');
+    await started.promise;
+    const recovery = h.mgr.replayOfflineQueue('after-reconnect');
+    ack.resolve();
+    await Promise.all([connect, recovery]);
+
+    expect(content.toString()).toBe('warm!');
+    expect(h.remote.writeBinary).toHaveBeenCalledOnce();
+    expect(h.vault.trigger.mock.calls).toEqual([['modify', h.vault.fileMap['note.md']]]);
+    expect(obsidian.recordedNotices()).toEqual(['Remote SSH: replayed 1 offline edit']);
+    expect((await OfflineQueue.open(queueDir)).pending()).toEqual([]);
+  });
+
+  it('waits for a confirmed append and its journal acknowledgement across two recoveries', async () => {
+    const journalStarted = deferred<void>();
+    const journalAck = deferred<void>();
+    const queueDisk = { ...fs.promises, appendFile: async (...args: Parameters<typeof fs.promises.appendFile>) => {
+      if (typeof args[1] === 'string' && args[1].includes('"type":"completed","id":1')) {
+        journalStarted.resolve();
+        await journalAck.promise;
+      }
+      await fs.promises.appendFile(...args);
+    } };
+    const h = harness({}, false, true, queueDisk);
+    const queueDir = path.join(h.root, '.custom', 'plugins', 'remote-ssh', 'queue');
+    const queue = await OfflineQueue.open(queueDir);
+    await queue.enqueue({ kind: 'append', path: 'note.md', contentBase64: 'IQ==' });
+    await queue.enqueue({ kind: 'write', path: 'second.md', contentBase64: 'dHdv' });
+    const remoteStarted = deferred<void>();
+    const remoteAck = deferred<void>();
+    let content = 'warm';
+    h.remote.writeBinary.mockImplementationOnce(async (_path, bytes) => {
+      content = bytes.toString();
+      remoteStarted.resolve();
+      await remoteAck.promise;
+    });
+    expect(await h.mgr.patch()).toBe(true);
+    const initial = h.mgr.replayOfflineQueue('after-connect');
+    await remoteStarted.promise;
+
+    const recover = async (remoteBasePath: string, writeBinary: typeof h.remote.writeBinary) => {
+      const run = {};
+      h.mgr.pauseForReconnect(run);
+      await h.mgr.handoffReconnect(run, {
+        ...h.conn.getAdapterTransport(), remoteBasePath, client: { ...h.conn.getAdapterTransport().client, writeBinary },
+      });
+      expect(h.mgr.finishReconnect(run)).toBe(true);
+      return { replay: h.mgr.replayOfflineQueue('after-reconnect') };
+    };
+    const obsoleteWrite = vi.fn(async (_path: string, _bytes: Buffer) => {});
+    const latestWrite = vi.fn(async (_path: string, _bytes: Buffer) => {});
+    const obsolete = await recover('/obsolete', obsoleteWrite);
+    const latest = await recover('/latest', latestWrite);
+    try {
+      expect(obsoleteWrite).not.toHaveBeenCalled();
+      expect(latestWrite).not.toHaveBeenCalled();
+      remoteAck.resolve();
+      await journalStarted.promise;
+      expect(latestWrite).not.toHaveBeenCalled();
+      expect((await OfflineQueue.open(queueDir)).pending()).toHaveLength(2);
+    } finally {
+      remoteAck.resolve();
+      journalAck.resolve();
+      await Promise.all([initial, obsolete.replay, latest.replay]);
+    }
+
+    expect(content).toBe('warm!');
+    expect(h.remote.writeBinary).toHaveBeenCalledOnce();
+    expect(obsoleteWrite).not.toHaveBeenCalled();
+    expect(latestWrite.mock.calls.map(([p, bytes]) => [p, bytes.toString()])).toEqual([['/latest/second.md', 'two']]);
+    expect(h.vault.trigger.mock.calls).toEqual([['create', h.vault.fileMap['second.md']]]);
+    expect((await OfflineQueue.open(queueDir)).pending()).toEqual([]);
+  });
+
+  it('retries a failed append completion after restore without applying the append again', async () => {
+    let failed = false;
+    const queueDisk = { ...fs.promises, appendFile: async (...args: Parameters<typeof fs.promises.appendFile>) => {
+      if (!failed && typeof args[1] === 'string' && args[1].includes('"type":"completed"')) {
+        failed = true;
+        throw new Error('journal write failed');
+      }
+      await fs.promises.appendFile(...args);
+    } };
+    const h = harness({}, false, true, queueDisk);
+    const queueDir = path.join(h.root, '.custom', 'plugins', 'remote-ssh', 'queue');
+    const queue = await OfflineQueue.open(queueDir);
+    await queue.enqueue({ kind: 'appendBinary', path: 'note.md', contentBase64: '/w==' });
+    await queue.enqueue({ kind: 'write', path: 'second.md', contentBase64: 'dHdv' });
+    let content = Buffer.from([0, 128]);
+    h.remote.readBinary.mockImplementation(async () => content);
+    h.remote.writeBinary.mockImplementation(async (p, bytes) => {
+      if (p === '/remote/note.md') content = bytes;
+    });
+
+    expect(await h.mgr.patch()).toBe(true);
+    await h.mgr.replayOfflineQueue('after-connect');
+    expect(h.remote.writeBinary).toHaveBeenCalledOnce();
+    expect((await OfflineQueue.open(queueDir)).pending()).toHaveLength(2);
+    h.mgr.restore();
+    expect(await h.mgr.patch()).toBe(true);
+    await h.mgr.replayOfflineQueue('after-connect');
+
+    expect(content).toEqual(Buffer.from([0, 128, 255]));
+    expect(h.remote.writeBinary.mock.calls.map(([p]) => p)).toEqual(['/remote/note.md', '/remote/second.md']);
+    expect((await OfflineQueue.open(queueDir)).pending()).toEqual([]);
+  });
+
+  it('preserves FIFO when an offline enqueue overlaps replay compaction', async () => {
+    const compacting = deferred<void>();
+    const replaceLog = deferred<void>();
+    const appendFile = vi.fn(fs.promises.appendFile);
+    const queueDisk = { ...fs.promises, appendFile, rename: async (...args: Parameters<typeof fs.promises.rename>) => {
+      compacting.resolve();
+      await replaceLog.promise;
+      await fs.promises.rename(...args);
+    } };
+    const h = harness({}, false, true, queueDisk);
+    const queueDir = path.join(h.root, '.custom', 'plugins', 'remote-ssh', 'queue');
+    const queue = await OfflineQueue.open(queueDir);
+    await queue.enqueue({ kind: 'write', path: 'large.md', contentBase64: Buffer.alloc(5000).toString('base64') });
+    await queue.enqueue({ kind: 'write', path: 'next.md', contentBase64: 'dHdv' });
+    expect(await h.mgr.patch()).toBe(true);
+    const initial = h.mgr.replayOfflineQueue('after-connect');
+    await compacting.promise;
+
+    const run = {};
+    h.mgr.pauseForReconnect(run);
+    appendFile.mockClear();
+    const enqueue = h.mgr.dataAdapter!.write('latest.md', 'three');
+    try {
+      expect(appendFile).not.toHaveBeenCalled();
+    } finally {
+      replaceLog.resolve();
+      await Promise.all([enqueue, initial]);
+    }
+    expect((await OfflineQueue.open(queueDir)).pending().map(e => e.op)).toEqual([
+      { kind: 'write', path: 'next.md', contentBase64: 'dHdv' },
+      { kind: 'write', path: 'latest.md', contentBase64: 'dGhyZWU=' },
+    ]);
+
+    await h.mgr.handoffReconnect(run, h.conn.getAdapterTransport());
+    expect(h.mgr.finishReconnect(run)).toBe(true);
+    await h.mgr.replayOfflineQueue('after-reconnect');
+    expect(h.remote.writeBinary.mock.calls.map(([p]) => p)).toEqual(['/remote/large.md', '/remote/next.md', '/remote/latest.md']);
+    expect((await OfflineQueue.open(queueDir)).pending()).toEqual([]);
+  });
+
+  it('leaves undispatched entries on disk when restoring during a confirmed write', async () => {
+    const h = harness({}, false);
+    const queueDir = path.join(h.root, '.custom', 'plugins', 'remote-ssh', 'queue');
+    const queue = await OfflineQueue.open(queueDir);
+    await queue.enqueue({ kind: 'write', path: 'first.md', contentBase64: 'b25l' });
+    await queue.enqueue({ kind: 'write', path: 'second.md', contentBase64: 'dHdv' });
+    const started = deferred<void>();
+    const ack = deferred<void>();
+    h.remote.writeBinary.mockImplementationOnce(async () => { started.resolve(); await ack.promise; });
+    expect(await h.mgr.patch()).toBe(true);
+    const initial = h.mgr.replayOfflineQueue('after-connect');
+    await started.promise;
+    h.mgr.restore();
+    ack.resolve();
+    await initial;
+
+    expect(h.remote.writeBinary).toHaveBeenCalledOnce();
+    expect(h.remote.stat).not.toHaveBeenCalled();
+    expect(h.vault.trigger).not.toHaveBeenCalled();
+    expect((await OfflineQueue.open(queueDir)).pending().map(e => e.op)).toEqual([
+      { kind: 'write', path: 'second.md', contentBase64: 'dHdv' },
+    ]);
+    expect(await h.mgr.patch()).toBe(true);
+    await h.mgr.replayOfflineQueue('after-connect');
+    expect(h.remote.writeBinary.mock.calls.map(([p]) => p)).toEqual(['/remote/first.md', '/remote/second.md']);
+    expect((await OfflineQueue.open(queueDir)).pending()).toEqual([]);
+  });
+
+  it('acknowledges a replayed config write without publishing through a retired stat', async () => {
+    const h = harness({}, false);
+    const queueDir = path.join(h.root, '.custom', 'plugins', 'remote-ssh', 'queue');
+    const queue = await OfflineQueue.open(queueDir);
+    const setting = '.custom/example.json';
+    const content = Buffer.from('{"example":true}');
+    await queue.enqueue({ kind: 'write', path: setting, contentBase64: content.toString('base64') });
+    const statStarted = deferred<void>();
+    const stat = deferred<typeof fileStat>();
+    h.remote.stat.mockImplementationOnce(() => { statStarted.resolve(); return stat.promise; });
+    expect(await h.mgr.patch()).toBe(true);
+    const replay = h.mgr.replayOfflineQueue('after-connect');
+    await statStarted.promise;
+    h.mgr.restore();
+    stat.resolve(fileStat);
+    await replay;
+
+    expect(h.remote.writeBinary.mock.calls.map(([, bytes]) => bytes)).toEqual([content]);
+    expect(fs.existsSync(path.join(h.root, setting))).toBe(false);
+    expect(h.vault.trigger).not.toHaveBeenCalled();
+    expect((await OfflineQueue.open(queueDir)).pending()).toEqual([]);
+  });
+
   it('publishes persisted text and binary writes in the SFTP shadow vault', async () => {
     const h = harness({}, false);
     const files = new Map([['/remote/note.md', Buffer.from('warm')]]);
@@ -501,6 +717,197 @@ describe('AdapterManager filesystem lifetime', () => {
     expect(await h.mgr.dataAdapter!.read('note.md')).toBe('fresh');
     expect(await h.surface.promises.readFile(abs, 'utf8')).toBe('fresh');
   });
+});
+
+it('reopens with the confirmed append durably completed after a partial tombstone write', async () => {
+  let injected = false;
+  const queueDisk = {
+    ...fs.promises,
+    appendFile: async (...args: Parameters<typeof fs.promises.appendFile>) => {
+      const line = args[1];
+      if (!injected && typeof line === 'string' && line.includes('"type":"completed","id":1')) {
+        injected = true;
+        await fs.promises.appendFile(args[0], line.slice(0, 18), 'utf8');
+        throw Object.assign(new Error('disk full after short write'), { code: 'ENOSPC' });
+      }
+      await fs.promises.appendFile(...args);
+    },
+  };
+  const h = harness({}, false, true, queueDisk);
+  const queueDir = path.join(h.root, '.custom', 'plugins', 'remote-ssh', 'queue');
+  const queue = await OfflineQueue.open(queueDir);
+  await queue.enqueue({ kind: 'append', path: 'note.md', contentBase64: 'IQ==' });
+  const second = await queue.enqueue({ kind: 'write', path: 'second.md', contentBase64: 'dHdv' });
+  let content = Buffer.from('warm');
+  h.remote.readBinary.mockImplementation(async () => content);
+  h.remote.writeBinary.mockImplementation(async (p, data) => {
+    if (p.endsWith('/second.md')) throw new Error('retry next time');
+    content = data;
+  });
+
+  expect(await h.mgr.patch()).toBe(true);
+  await h.mgr.replayOfflineQueue('after-connect');
+  expect(injected).toBe(true);
+  expect(h.remote.writeBinary.mock.calls.map(([p]) => p)).toEqual(['/remote/note.md']);
+
+  const run = {};
+  h.mgr.pauseForReconnect(run);
+  await h.mgr.handoffReconnect(run, h.conn.getAdapterTransport());
+  expect(h.mgr.finishReconnect(run)).toBe(true);
+  await h.mgr.replayOfflineQueue('after-reconnect');
+
+  expect(content.toString()).toBe('warm!');
+  expect(h.remote.writeBinary.mock.calls.map(([p]) => p)).toEqual(['/remote/note.md', '/remote/second.md']);
+  expect((await OfflineQueue.open(queueDir)).pending().map(entry => entry.id)).toEqual([second]);
+});
+
+it('keeps a confirmed append completed if the local materialized-note stat fails', async () => {
+  const h = harness();
+  const target = path.join(h.root, 'note.md');
+  let failLocalStat = false;
+  const physicalStat = h.surface.statSync;
+  h.surface.statSync = ((...args: Parameters<typeof fs.statSync>) => {
+    if (failLocalStat && args[0] === target) {
+      throw Object.assign(new Error('local note stat failed'), { code: 'EIO' });
+    }
+    return physicalStat(...args);
+  }) as typeof fs.statSync;
+  const queueDir = path.join(h.root, '.custom', 'plugins', 'remote-ssh', 'queue');
+  const queue = await OfflineQueue.open(queueDir);
+  await queue.enqueue({ kind: 'append', path: 'note.md', contentBase64: 'IQ==' });
+  let content = Buffer.from('warm');
+  h.remote.readBinary.mockImplementation(async () => content);
+  h.remote.writeBinary.mockImplementation(async (_p, data) => {
+    content = data;
+    failLocalStat = true;
+  });
+
+  expect(await h.mgr.patch()).toBe(true);
+  expect(await h.mgr.dataAdapter!.materializeAsync('note.md')).toBe(true);
+  try {
+    await h.mgr.replayOfflineQueue('after-connect');
+  } finally {
+    failLocalStat = false;
+  }
+
+  expect(content.toString()).toBe('warm!');
+  expect(h.remote.writeBinary).toHaveBeenCalledOnce();
+  expect((await OfflineQueue.open(queueDir)).pending()).toEqual([]);
+  expect(await h.surface.promises.readFile(target, 'utf8')).toBe('warm!');
+});
+
+it('acknowledges a cancel chosen while current when recovery starts before the modal promise unwinds', async () => {
+  const h = harness({}, false);
+  const queueDir = path.join(h.root, '.custom', 'plugins', 'remote-ssh', 'queue');
+  const queue = await OfflineQueue.open(queueDir);
+  await queue.enqueue({ kind: 'writeBinary', path: 'note.md', contentBase64: 'IQ==', expectedMtime: 1 });
+  const cancelReady = deferred<() => void>();
+  function makeElement(_tag?: string, options?: { text?: string }) {
+    const element = {
+      appendChild() {}, appendText() {}, empty() {}, setText() {},
+      createDiv: makeElement, createEl: makeElement, onclick: undefined as (() => void) | undefined,
+    };
+    if (options?.text === 'Cancel') cancelReady.resolve(() => element.onclick!());
+    return element;
+  }
+  vi.stubGlobal('document', { createElement: makeElement });
+  h.remote.writeBinary.mockRejectedValueOnce(Object.assign(new Error('precondition failed'), { code: -32020 }));
+
+  expect(await h.mgr.patch()).toBe(true);
+  const replay = h.mgr.replayOfflineQueue('after-connect');
+  const clickCancel = await cancelReady.promise;
+  expect(h.mgr.dataAdapter!.isReconnecting()).toBe(false);
+  clickCancel();
+  queueMicrotask(() => h.mgr.pauseForReconnect({}));
+  await replay;
+  expect(h.mgr.dataAdapter!.isReconnecting()).toBe(true);
+  expect(h.remote.writeBinary).toHaveBeenCalledOnce();
+  expect((await OfflineQueue.open(queueDir)).pending()).toEqual([]);
+});
+
+it('persists an acknowledgement retried after a partial journal append', async () => {
+  let failCompletion = true;
+  const queueDisk = { ...fs.promises, appendFile: async (...args: Parameters<typeof fs.promises.appendFile>) => {
+    const [file, data, options] = args;
+    if (failCompletion && typeof data === 'string' && data.includes('"type":"completed"')) {
+      failCompletion = false;
+      await fs.promises.appendFile(file, data.slice(0, 10), options);
+      throw Object.assign(new Error('disk filled during append'), { code: 'ENOSPC' });
+    }
+    await fs.promises.appendFile(...args);
+  } };
+  const h = harness({}, false, true, queueDisk);
+  const queueDir = path.join(h.root, '.custom', 'plugins', 'remote-ssh', 'queue');
+  const queue = await OfflineQueue.open(queueDir);
+  await queue.enqueue({ kind: 'append', path: 'note.md', contentBase64: 'IQ==' });
+  expect(await h.mgr.patch()).toBe(true);
+  await h.mgr.replayOfflineQueue('after-connect');
+  h.mgr.restore();
+  expect(await h.mgr.patch()).toBe(true);
+  await h.mgr.replayOfflineQueue('after-connect');
+  expect(h.remote.writeBinary).toHaveBeenCalledOnce();
+  expect((await OfflineQueue.open(queueDir)).pending()).toEqual([]);
+});
+
+it('refreshes the on-demand local copy after a transient eviction stat error', async () => {
+  const h = harness();
+  const target = path.join(h.root, 'note.md');
+  let failNextLocalStat = false;
+  const physicalStat = h.surface.statSync;
+  h.surface.statSync = ((...args: Parameters<typeof fs.statSync>) => {
+    if (failNextLocalStat && args[0] === target) {
+      failNextLocalStat = false;
+      throw Object.assign(new Error('local note stat failed'), { code: 'EIO' });
+    }
+    return physicalStat(...args);
+  }) as typeof fs.statSync;
+
+  const queueDir = path.join(h.root, '.custom', 'plugins', 'remote-ssh', 'queue');
+  const queue = await OfflineQueue.open(queueDir);
+  await queue.enqueue({ kind: 'append', path: 'note.md', contentBase64: 'IQ==' });
+  let content = Buffer.from('warm');
+  h.remote.readBinary.mockImplementation(async () => content);
+  h.remote.stat.mockImplementation(async () => ({ ...fileStat, size: content.length }));
+  h.remote.writeBinary.mockImplementation(async (_p, data) => {
+    content = data;
+    failNextLocalStat = true;
+  });
+
+  expect(await h.mgr.patch()).toBe(true);
+  expect(await h.surface.promises.readFile(target, 'utf8')).toBe('warm');
+  await h.mgr.replayOfflineQueue('after-connect');
+
+  expect(failNextLocalStat).toBe(false);
+  expect(content.toString()).toBe('warm!');
+  expect((await OfflineQueue.open(queueDir)).pending()).toEqual([]);
+  expect(await h.surface.promises.readFile(target, 'utf8')).toBe('warm!');
+});
+
+it('closes a replay conflict prompt on retirement and leaves the edit pending', async () => {
+  const h = harness({}, false);
+  const queueDir = path.join(h.root, '.custom', 'plugins', 'remote-ssh', 'queue');
+  const queue = await OfflineQueue.open(queueDir);
+  const op = { kind: 'write', path: 'note.md', contentBase64: 'b2ZmbGluZQ==', expectedMtime: 1 } as const;
+  await queue.enqueue(op);
+  vi.stubGlobal('document', { createElement: () => ({ appendChild() {} }) });
+  const open = vi.spyOn(obsidian.Modal.prototype, 'open').mockImplementation(() => {});
+  const close = vi.spyOn(obsidian.Modal.prototype, 'close').mockImplementation(() => {});
+  try {
+    h.remote.writeBinary.mockRejectedValueOnce(Object.assign(new Error('Remote changed'), { code: -32020 }));
+    expect(await h.mgr.patch()).toBe(true);
+    const replay = h.mgr.replayOfflineQueue('after-connect');
+    await vi.waitFor(() => expect(open).toHaveBeenCalledOnce());
+    h.mgr.restore();
+    await replay;
+
+    expect(close).toHaveBeenCalledOnce();
+    expect(h.remote.writeBinary).toHaveBeenCalledOnce();
+    expect(h.vault.trigger).not.toHaveBeenCalled();
+    expect((await OfflineQueue.open(queueDir)).pending().map(e => e.op)).toEqual([op]);
+  } finally {
+    open.mockRestore();
+    close.mockRestore();
+  }
 });
 
 it.each([true, false])('dismisses an obsolete settings conflict modal on transport abort (ancestor: %s)', async (hasAncestor) => {

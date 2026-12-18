@@ -440,7 +440,9 @@ export default class RemoteSshPlugin extends Plugin {
     const run = {};
     const isCurrent = () => this.adapterMgr.isReconnectCurrent(run);
     this.adapterMgr.pauseForReconnect(run);
-    let finished: boolean;
+    this.population?.pause();
+    this.pauseSettingsForRecovery(run);
+    let handedOff = false;
     try {
       if (this.conn.daemonDeployer && this.conn.isAlive()) {
         try { await this.conn.daemonDeployer.stop(isCurrent); } catch { /* best effort */ }
@@ -454,10 +456,18 @@ export default class RemoteSshPlugin extends Plugin {
       await this.conn.startRpcSession(profile, basePath, isCurrent);
       if (!isCurrent()) throw new Error('Daemon restart was superseded');
       await this.adapterMgr.handoffReconnect(run, this.conn.getAdapterTransport());
+      handedOff = true;
     } finally {
-      finished = this.adapterMgr.finishReconnect(run);
+      if (this.adapterMgr.finishReconnect(run)) {
+        const da = this.adapterMgr.dataAdapter;
+        if (da) this.resumePopulation(da);
+        if (da && handedOff) void this.replayAfterReconnect(da, run);
+        else if (this.settingsRecovery === run) {
+          this.settingsRecovery = null;
+          this.deviceSettings?.resume();
+        }
+      }
     }
-    if (finished) void this.adapterMgr.replayOfflineQueue('after-reconnect');
   }
 
   async saveSettings() {
@@ -554,12 +564,12 @@ export default class RemoteSshPlugin extends Plugin {
       void this.disconnect().catch(() => { /* already errored */ });
       return;
     }
-    if (this.reconnectRun || this.recoveredStartupRevision === attempt) return;
-
-    const userLabel = ConnectionManager.formatUserLabel(this.settings);
-    new Notice(
-      `Remote SSH: Connected to ${profile.name} as ${userLabel} via ${transport.toUpperCase()}${rpcSummary}`,
-    );
+    if (!this.reconnectRun && this.recoveredStartupRevision !== attempt) {
+      const userLabel = ConnectionManager.formatUserLabel(this.settings);
+      new Notice(
+        `Remote SSH: Connected to ${profile.name} as ${userLabel} via ${transport.toUpperCase()}${rpcSummary}`,
+      );
+    }
     void this.adapterMgr.replayOfflineQueue('after-connect');
   }
 
@@ -780,8 +790,7 @@ export default class RemoteSshPlugin extends Plugin {
     const run = { adapter: this.adapterMgr.dataAdapter };
     this.reconnectRun = run;
     this.adapterMgr.pauseForReconnect(run);
-    this.settingsRecovery = run;
-    this.deviceSettings?.pause();
+    this.pauseSettingsForRecovery(run);
     const currentAdapter = () => {
       if (this.reconnectRun !== run) return null;
       // Initial patching may still be waiting on the bridge or offline queue.
@@ -818,19 +827,20 @@ export default class RemoteSshPlugin extends Plugin {
         `Remote SSH: Reconnecting (attempt ${s.attempt}/${s.totalAttempts})…`,
       );
     } else if (s.kind === 'recovered') {
-      if (this.reconnectRun) this.adapterMgr.finishReconnect(this.reconnectRun);
+      const run = this.reconnectRun;
+      this.reconnectRun = null;
+      this.conn.reconnectManager = null;
+      if (!run || !this.adapterMgr.finishReconnect(run)) return;
       this.setState(SyncState.CONNECTED);
       if (da) this.resumePopulation(da);
       new Notice('Remote SSH: reconnected');
-      this.reconnectRun = null;
-      this.conn.reconnectManager = null;
       // Drain any writes that landed during the disconnect. Fire-and-
       // forget: the user's already-back state is independent of the
       // replay outcome, and individual op failures stay in the queue
       // for the next reconnect.
       if (da) {
         this.recoveredStartupRevision = this.startupRevision;
-        void this.replayAfterReconnect(da, this.settingsRecovery);
+        void this.replayAfterReconnect(da, run);
       } else {
         this.settingsRecovery = null;
       }
@@ -933,7 +943,7 @@ export default class RemoteSshPlugin extends Plugin {
   private connecting: Promise<void> | null = null;
   private disconnecting: Promise<void> | null = null;
   private reconnectRun: object | null = null;
-  // Recovery can start replay before the initial patch continuation runs.
+  // An initial patch can finish after the shadow window already announced recovery.
   private recoveredStartupRevision: number | null = null;
 
   private replaceStartup(): number {
@@ -953,7 +963,12 @@ export default class RemoteSshPlugin extends Plugin {
     if (hadPopulation && this.state === SyncState.CONNECTED) this.statusBar?.update(this.state);
   }
 
-  private async replayAfterReconnect(da: SftpDataAdapter, recovery: object | null): Promise<void> {
+  private pauseSettingsForRecovery(run: object): void {
+    this.settingsRecovery = run;
+    this.deviceSettings?.pause();
+  }
+
+  private async replayAfterReconnect(da: SftpDataAdapter, recovery: object): Promise<void> {
     try {
       await this.adapterMgr.replayOfflineQueue('after-reconnect');
     } catch (e) {

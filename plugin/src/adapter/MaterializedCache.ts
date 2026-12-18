@@ -7,6 +7,10 @@ export interface MaterializedStat {
   mtimeMs: number;
 }
 
+interface MaterializedEntry extends MaterializedStat {
+  evictionPending?: true;
+}
+
 /** Filesystem surface, injected so the budget/LRU logic tests without a disk. */
 export interface MaterializedCacheDeps {
   /**
@@ -58,7 +62,7 @@ export interface MaterializedCacheDeps {
  */
 export class MaterializedCache {
   /** rel → stat as written. Insertion order is the LRU order. */
-  private readonly entries = new Map<string, MaterializedStat>();
+  private readonly entries = new Map<string, MaterializedEntry>();
   private total = 0;
 
   constructor(private readonly deps: MaterializedCacheDeps) {}
@@ -120,8 +124,9 @@ export class MaterializedCache {
 
   /** True when `rel` has a materialised copy that is still untouched. */
   has(rel: string): boolean {
+    this.retryEviction(rel);
     const known = this.entries.get(rel);
-    if (!known) return false;
+    if (!known || known.evictionPending) return false;
     const abs = this.deps.absOf(rel);
     if (!abs) {
       this.forget(rel);
@@ -172,7 +177,12 @@ export class MaterializedCache {
     this.total = 0;
   }
 
-  private touch(rel: string, stat: MaterializedStat): void {
+  /** Recheck an invalidated copy before allowing another direct read. */
+  retryEviction(rel: string): void {
+    if (this.entries.get(rel)?.evictionPending) this.evict(rel);
+  }
+
+  private touch(rel: string, stat: MaterializedEntry): void {
     this.entries.delete(rel);
     this.entries.set(rel, stat);
   }
@@ -199,7 +209,14 @@ export class MaterializedCache {
       this.forget(rel);
       return;
     }
-    const now = this.deps.statFile(abs);
+    let now: MaterializedStat | null;
+    try {
+      now = this.deps.statFile(abs);
+    } catch (e) {
+      known.evictionPending = true;
+      logger.warn(`MaterializedCache: could not inspect "${rel}" for eviction (${errorMessage(e)})`);
+      return;
+    }
     if (now && (now.size !== known.size || now.mtimeMs !== known.mtimeMs)) {
       logger.info(
         `MaterializedCache: "${rel}" changed on disk since it was materialised — ` +
@@ -211,7 +228,9 @@ export class MaterializedCache {
     try {
       this.deps.deleteFile(abs);
     } catch (e) {
+      known.evictionPending = true;
       logger.warn(`MaterializedCache: could not evict "${rel}" (${errorMessage(e)})`);
+      return;
     }
     this.forget(rel);
   }

@@ -1,6 +1,6 @@
-import type { OfflineQueue, QueuedOp } from './OfflineQueue';
+import type { OfflineQueue, QueueEntry, QueuedOp } from './OfflineQueue';
 import { logger } from '../util/logger';
-import { errorMessage } from "../util/errorMessage";
+import { errorMessage } from '../util/errorMessage';
 
 /**
  * Slim adapter surface the replayer drives. Matches
@@ -13,7 +13,7 @@ export type ReplayOutcome =
   | { result: 'error'; message: string };
 
 export interface ReplayTarget {
-  replayQueuedOp(op: QueuedOp): Promise<ReplayOutcome>;
+  replayQueuedOp(op: QueuedOp, signal: AbortSignal): Promise<ReplayOutcome>;
 }
 
 export interface ReplayReport {
@@ -25,79 +25,84 @@ export interface ReplayReport {
   errors: Array<{ id: number; message: string }>;
 }
 
-/**
- * Drains an `OfflineQueue` against a connected adapter once an SSH
- * session has recovered. One-shot: instantiate, call `run()`, throw
- * away.
- *
- * Behaviour:
- *
- * - Replays oldest-first so a chain of edits to the same file lands
- *   in the order the user typed them.
- * - On a successful op (`ok`) or a user-resolved conflict
- *   (`conflict`), marks the queue entry completed and continues.
- * - On a transport error (`error`), logs and STOPS so the next
- *   reconnect retries from the same entry. We could choose to
- *   continue with later entries, but the user's mental model is
- *   "edits land in order" and skipping risks a write on a path that
- *   depends on an earlier rename / mkdir.
- */
+interface ReplayBinding {
+  target: ReplayTarget;
+  controller: AbortController;
+  drain?: Promise<ReplayReport>;
+}
+
+function emptyReport(): ReplayReport {
+  return { drained: 0, conflicts: 0, errors: [] };
+}
+
+/** Owns the FIFO and its in-flight acknowledgement across transport bindings. */
 export class QueueReplayer {
-  constructor(
-    private readonly queue: OfflineQueue,
-    private readonly target: ReplayTarget,
-  ) {}
+  private binding: ReplayBinding | undefined;
+  private previousDrain: Promise<unknown> = Promise.resolve();
+  private completion?: { id: number; result: 'ok' | 'conflict' };
 
-  async run(): Promise<ReplayReport> {
-    const report: ReplayReport = { drained: 0, conflicts: 0, errors: [] };
-    const initialPending = this.queue.pending();
-    if (initialPending.length === 0) return report;
+  constructor(private readonly queue: OfflineQueue) {}
 
-    logger.info(`QueueReplayer: draining ${initialPending.length} pending entries`);
+  bind(target: ReplayTarget): void {
+    this.retire();
+    this.binding = { target, controller: new AbortController() };
+  }
 
-    for (const entry of initialPending) {
-      let outcome: ReplayOutcome;
-      try {
-        outcome = await this.target.replayQueuedOp(entry.op);
-      } catch (e) {
-        // The target should never throw — `replayQueuedOp` returns
-        // a discriminated outcome — but if a fake's behaviour
-        // diverges, surface it as an error rather than crashing the
-        // whole drain.
+  retire(): void {
+    const binding = this.binding;
+    this.binding = undefined;
+    binding?.controller.abort();
+  }
+
+  run(publish?: (report: ReplayReport) => void): Promise<ReplayReport> {
+    const binding = this.binding;
+    if (!binding) return Promise.resolve(emptyReport());
+    if (binding.drain) return binding.drain;
+    const { target, controller: { signal } } = binding;
+    binding.drain = this.previousDrain.then(async () => {
+      const report = await this.drain(target, signal);
+      if (!signal.aborted) publish?.(report);
+      return report;
+    });
+    this.previousDrain = binding.drain.catch(() => {});
+    return binding.drain;
+  }
+
+  private async drain(target: ReplayTarget, signal: AbortSignal): Promise<ReplayReport> {
+    const report = emptyReport();
+    while (!signal.aborted) {
+      const completed = await this.queue.withHead(entry => {
+        if (signal.aborted) return false;
+        // A discard may have removed the entry after its remote effect.
+        if (this.completion?.id !== entry?.id) this.completion = undefined;
+        return entry ? this.replayEntry(entry, target, signal, report) : false;
+      });
+      if (!completed) break;
+    }
+    return report;
+  }
+
+  private async replayEntry(
+    entry: QueueEntry, target: ReplayTarget, signal: AbortSignal, report: ReplayReport,
+  ): Promise<boolean> {
+    try {
+      if (!this.completion) {
+        const outcome = await target.replayQueuedOp(entry.op, signal);
+        if (outcome.result === 'error') throw new Error(outcome.message);
+        this.completion = { id: entry.id, result: outcome.result };
+      }
+      await this.queue.markCompleted(entry.id);
+      if (this.completion.result === 'ok') report.drained++;
+      else report.conflicts++;
+      this.completion = undefined;
+      return true;
+    } catch (e) {
+      if (!signal.aborted || this.completion) {
         const message = errorMessage(e);
         report.errors.push({ id: entry.id, message });
-        logger.error(`QueueReplayer: target threw on entry #${entry.id} (${entry.op.kind}): ${message}`);
-        break;
+        logger.warn(`QueueReplayer: entry #${entry.id} (${entry.op.kind}): ${message}`);
       }
-
-      if (outcome.result === 'ok') {
-        await this.queue.markCompleted(entry.id);
-        report.drained++;
-        continue;
-      }
-
-      if (outcome.result === 'conflict') {
-        // The user chose `keep-theirs` or cancelled the modal. Either
-        // way the op is decided; mark complete so we don't re-prompt
-        // on the next reconnect.
-        await this.queue.markCompleted(entry.id);
-        report.conflicts++;
-        continue;
-      }
-
-      // outcome.result === 'error'
-      report.errors.push({ id: entry.id, message: outcome.message });
-      logger.warn(
-        `QueueReplayer: entry #${entry.id} (${entry.op.kind}) failed: ${outcome.message}; ` +
-        'leaving it queued for the next reconnect',
-      );
-      break;
+      return false;
     }
-
-    logger.info(
-      `QueueReplayer: drain complete — drained=${report.drained}, conflicts=${report.conflicts}, ` +
-      `errors=${report.errors.length}, remaining=${this.queue.pending().length}`,
-    );
-    return report;
   }
 }

@@ -30,6 +30,8 @@ export interface FsModulePatcherDeps {
   /** Vault-relative config dir; it is real on disk and must stay untouched. */
   configDir: string;
   tree: VaultTreeView;
+  /** Recheck a disk copy whose invalidation previously failed. */
+  retryEviction?(rel: string): void;
   /**
    * Put one file on the disk, synchronously. True when it is there
    * afterwards. Bounded by the cache budget — a refusal just means the
@@ -176,7 +178,7 @@ export class FsModulePatcher {
     const original = this.promiseOrig<(...a: unknown[]) => Promise<unknown>>('readFile');
     return async (target: unknown, ...rest: unknown[]): Promise<unknown> => {
       const rel = this.toVaultRel(target);
-      if (rel !== null && rel !== '' && !this.existsOnDisk(target)) {
+      if (this.needsMaterialization(rel, target)) {
         try {
           await this.deps.materializeAsync(rel);
         } catch (e) {
@@ -263,7 +265,7 @@ export class FsModulePatcher {
     const original = this.orig<(...a: unknown[]) => unknown>('readFileSync');
     return (target: unknown, ...rest: unknown[]): unknown => {
       const rel = this.toVaultRel(target);
-      if (rel !== null && rel !== '' && !this.existsOnDisk(target)) {
+      if (this.needsMaterialization(rel, target)) {
         // The request that materialises. If it is refused (over budget,
         // no bridge, unknown path) the original throws ENOENT below,
         // which is exactly what the caller would have got before.
@@ -316,6 +318,12 @@ export class FsModulePatcher {
       if (!entry) return original(target, ...rest);   // let the real ENOENT happen
       return makeStats(entry);
     };
+  }
+
+  private needsMaterialization(rel: string | null, target: unknown): rel is string {
+    if (rel === null || rel === '') return false;
+    this.deps.retryEviction?.(rel);
+    return !this.existsOnDisk(target);
   }
 
   private existsOnDisk(target: unknown): boolean {

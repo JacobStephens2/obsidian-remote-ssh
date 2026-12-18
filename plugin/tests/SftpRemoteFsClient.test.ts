@@ -76,22 +76,22 @@ describe('SftpRemoteFsClient', () => {
     await wrap.writeBinary('a.bin', buf, 1, checkConnected);
     await wrap.mkdirp('docs/sub', checkConnected);
     await wrap.remove('trash.md');
-    await wrap.rmdir('empty-dir', true);
+    await wrap.rmdir('empty-dir', true, checkConnected);
     await wrap.rename('old.md', 'new.md');
-    await wrap.copy('src.md', 'dst.md');
+    await wrap.copy('src.md', 'dst.md', checkConnected);
 
     expect(calls.writeBinary).toEqual(['a.bin', buf, checkConnected]);
     expect(calls.mkdirp).toEqual(['docs/sub', checkConnected]);
     expect(calls.remove).toEqual(['trash.md']);
-    expect(calls.rmdir).toEqual(['empty-dir', true]);
+    expect(calls.rmdir).toEqual(['empty-dir', true, checkConnected]);
     expect(calls.rename).toEqual(['old.md', 'new.md']);
-    expect(calls.copy).toEqual(['src.md', 'dst.md']);
+    expect(calls.copy).toEqual(['src.md', 'dst.md', checkConnected]);
   });
 
   it('rmdir defaults recursive to undefined when caller omits it', async () => {
     const { client, calls } = mockSftp();
     const wrap = new SftpRemoteFsClient(client);
     await wrap.rmdir('empty-dir');
-    expect(calls.rmdir).toEqual(['empty-dir', undefined]);
+    expect(calls.rmdir).toEqual(['empty-dir', undefined, undefined]);
   });
 });

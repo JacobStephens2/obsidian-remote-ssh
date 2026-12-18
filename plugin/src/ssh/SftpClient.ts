@@ -11,6 +11,9 @@ import { createProxyCommandTunnel } from './ProxyCommandTunnel';
 import { logger } from '../util/logger';
 import { asError, errorMessage } from '../util/errorMessage';
 
+// Guarded SFTP uploads use the daemon's hidden atomic-write name with a UUID.
+const GUARDED_WRITE_STAGE = /^\.rsh-write-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/;
+
 export type CloseListener = (info: { unexpected: boolean }) => void;
 
 /**
@@ -106,7 +109,7 @@ export class SftpClient {
   private client: Client | null = null;
   private sftp: SFTPWrapper | null = null;
   private profile: SshProfile | null = null;
-  private readonly abandonedSettingsStages = new Map<string, { profile: SshProfile | null; remotePath: string }>();
+  private readonly abandonedWriteStages = new Map<string, { profile: SshProfile | null; remotePath: string }>();
   private closeListeners: CloseListener[] = [];
   private intentionalDisconnect = false;
   private remoteHome: string | null = null;
@@ -472,6 +475,11 @@ export class SftpClient {
   }
 
   async list(remotePath: string): Promise<RemoteEntry[]> {
+    const entries = await this.listDirectory(remotePath);
+    return entries.filter(entry => !entry.isFile || !GUARDED_WRITE_STAGE.test(entry.name));
+  }
+
+  private listDirectory(remotePath: string): Promise<RemoteEntry[]> {
     const sftp = this.requireSftp();
     return new Promise((resolve, reject) => {
       sftp.readdir(remotePath, (err, list) => {
@@ -492,15 +500,18 @@ export class SftpClient {
   async listRecursive(
     rootPath: string,
     filter?: (relativePath: string) => boolean,
+    checkConnected?: () => void,
   ): Promise<RemoteEntryWithRel[]> {
     const out: RemoteEntryWithRel[] = [];
     const queue: string[] = [rootPath];
     const visited = new Set<string>();
     while (queue.length > 0) {
       const dir = queue.shift()!;
+      checkConnected?.();
       let entries: RemoteEntry[];
       try {
-        entries = await this.list(dir);
+        // Recursive removal also needs any abandoned atomic-write stages.
+        entries = await this.listDirectory(dir);
       } catch (e) {
         logger.warn(`listRecursive: cannot readdir "${dir}": ${errorMessage(e)}`);
         continue;
@@ -546,11 +557,13 @@ export class SftpClient {
     checkConnected?.();
     const sftp = this.requireSftp();
     const { profile } = this;
-    if (checkConnected && this.abandonedSettingsStages.size > 0) {
-      await this.cleanAbandonedSettingsStages(sftp, profile, remotePath, checkConnected);
+    if (checkConnected && this.abandonedWriteStages.size > 0) {
+      await this.cleanAbandonedWriteStages(sftp, profile, remotePath, checkConnected);
       checkConnected();
     }
-    const tmpPath = (checkConnected ? `${remotePath}.${randomUUID()}` : remotePath) + TMP_SUFFIX;
+    const tmpPath = checkConnected
+      ? `${remotePath.slice(0, remotePath.lastIndexOf('/') + 1)}.rsh-write-${randomUUID()}.tmp`
+      : remotePath + TMP_SUFFIX;
     try {
       await new Promise<void>((resolve, reject) => {
         sftp.writeFile(tmpPath, data, err => err ? reject(asError(err)) : resolve());
@@ -561,9 +574,8 @@ export class SftpClient {
       try {
         checkConnected?.();
       } catch {
-        // The abandoned upload owns a unique temp. A later live write to
-        // this setting can remove it without reviving the cancelled request.
-        this.abandonedSettingsStages.set(tmpPath, { profile, remotePath });
+        // A later guarded write to this path can clean up the unique stage.
+        this.abandonedWriteStages.set(tmpPath, { profile, remotePath });
         throw e;
       }
       try { await this.unlink(sftp, tmpPath); } catch { /* ignore cleanup failure */ }
@@ -571,14 +583,14 @@ export class SftpClient {
     }
   }
 
-  private async cleanAbandonedSettingsStages(
+  private async cleanAbandonedWriteStages(
     sftp: SFTPWrapper, profile: SshProfile | null, remotePath: string, checkConnected: () => void,
   ): Promise<void> {
-    for (const [temporary, abandoned] of this.abandonedSettingsStages) {
+    for (const [temporary, abandoned] of this.abandonedWriteStages) {
       if (abandoned.profile !== profile || abandoned.remotePath !== remotePath) continue;
       checkConnected();
       try { await this.unlink(sftp, temporary); } catch { /* best effort */ }
-      this.abandonedSettingsStages.delete(temporary);
+      this.abandonedWriteStages.delete(temporary);
     }
   }
 
@@ -597,10 +609,11 @@ export class SftpClient {
     });
   }
 
-  async copy(srcPath: string, destPath: string): Promise<void> {
+  async copy(srcPath: string, destPath: string, checkConnected?: () => void): Promise<void> {
     // SFTP has no native copy; round-trip via memory.
+    checkConnected?.();
     const data = await this.readBinary(srcPath);
-    await this.writeBinary(destPath, data);
+    await this.writeBinary(destPath, data, checkConnected);
   }
 
   async remove(remotePath: string): Promise<void> {
@@ -655,22 +668,28 @@ export class SftpClient {
     }
   }
 
-  async rmdir(remotePath: string, recursive = false): Promise<void> {
+  async rmdir(remotePath: string, recursive = false, checkConnected?: () => void): Promise<void> {
+    checkConnected?.();
     const sftp = this.requireSftp();
     if (recursive) {
-      const entries = await this.listRecursive(remotePath);
+      const entries = await this.listRecursive(remotePath, undefined, checkConnected);
       const depth = (p: string) => p.split('/').length;
       const files = entries.filter(e => !e.isDirectory);
       const dirs = entries.filter(e => e.isDirectory).sort((a, b) => depth(b.relativePath) - depth(a.relativePath));
       for (const f of files) {
-        await this.remove(`${remotePath}/${f.relativePath}`);
+        checkConnected?.();
+        await this.unlink(sftp, `${remotePath}/${f.relativePath}`);
       }
       for (const d of dirs) {
-        await new Promise<void>((resolve, reject) => {
-          sftp.rmdir(`${remotePath}/${d.relativePath}`, err => err ? reject(asError(err)) : resolve());
-        });
+        checkConnected?.();
+        await this.removeDirectory(sftp, `${remotePath}/${d.relativePath}`);
       }
     }
+    checkConnected?.();
+    return this.removeDirectory(sftp, remotePath);
+  }
+
+  private removeDirectory(sftp: SFTPWrapper, remotePath: string): Promise<void> {
     return new Promise((resolve, reject) => {
       sftp.rmdir(remotePath, err => err ? reject(asError(err)) : resolve());
     });

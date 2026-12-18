@@ -50,9 +50,9 @@ export interface RemoteFsClient {
   /** File-only remove. Directories must go through `rmdir`. */
   remove(path: string): Promise<void>;
 
-  rmdir(path: string, recursive?: boolean): Promise<void>;
+  rmdir(path: string, recursive?: boolean, checkConnected?: () => void): Promise<void>;
   rename(oldPath: string, newPath: string): Promise<void>;
-  copy(srcPath: string, destPath: string): Promise<void>;
+  copy(srcPath: string, destPath: string, checkConnected?: () => void): Promise<void>;
 }
 
 /** Called with `{unexpected:true}` when the connection dropped without a clean disconnect. */
