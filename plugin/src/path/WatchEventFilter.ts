@@ -71,7 +71,7 @@ export function interpretWatchEvent(
  * We match conservatively: the pattern must appear as a basename
  * component, not somewhere mid-string.
  */
-function looksLikeAtomicWriteTmp(path: string): boolean {
+export function looksLikeAtomicWriteTmp(path: string): boolean {
   const i = path.lastIndexOf('/');
   const name = i < 0 ? path : path.slice(i + 1);
   return name.startsWith('.rsh-write-') && name.endsWith('.tmp');

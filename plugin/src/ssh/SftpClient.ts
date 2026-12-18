@@ -4,6 +4,7 @@ import type { ClientChannel, ConnectConfig, KeyboardInteractiveCallback, Prompt,
 import type { Duplex } from 'stream';
 import type { RemoteEntry, RemoteStat, SshProfile } from '../types';
 import { TMP_SUFFIX } from '../constants';
+import { looksLikeAtomicWriteTmp } from '../path/WatchEventFilter';
 import { AuthResolver } from './AuthResolver';
 import { HostKeyStore, type HostKeyMismatchHandler } from './HostKeyStore';
 import { createJumpTunnel } from './JumpHostTunnel';
@@ -472,6 +473,11 @@ export class SftpClient {
   }
 
   async list(remotePath: string): Promise<RemoteEntry[]> {
+    const entries = await this.listDirectory(remotePath);
+    return entries.filter(entry => !looksLikeAtomicWriteTmp(entry.name));
+  }
+
+  private listDirectory(remotePath: string): Promise<RemoteEntry[]> {
     const sftp = this.requireSftp();
     return new Promise((resolve, reject) => {
       sftp.readdir(remotePath, (err, list) => {
@@ -502,7 +508,8 @@ export class SftpClient {
       checkConnected?.();
       let entries: RemoteEntry[];
       try {
-        entries = await this.list(dir);
+        // Recursive removal also needs any abandoned atomic-write stages.
+        entries = await this.listDirectory(dir);
       } catch (e) {
         logger.warn(`listRecursive: cannot readdir "${dir}": ${errorMessage(e)}`);
         continue;
@@ -552,7 +559,9 @@ export class SftpClient {
       await this.cleanAbandonedWriteStages(sftp, profile, remotePath, checkConnected);
       checkConnected();
     }
-    const tmpPath = (checkConnected ? `${remotePath}.${randomUUID()}` : remotePath) + TMP_SUFFIX;
+    const tmpPath = checkConnected
+      ? `${remotePath.slice(0, remotePath.lastIndexOf('/') + 1)}.rsh-write-${randomUUID()}.tmp`
+      : remotePath + TMP_SUFFIX;
     try {
       await new Promise<void>((resolve, reject) => {
         sftp.writeFile(tmpPath, data, err => err ? reject(asError(err)) : resolve());

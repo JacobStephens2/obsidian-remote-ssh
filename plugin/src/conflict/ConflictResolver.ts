@@ -16,11 +16,16 @@ export type TextConflictDecision =
   | { decision: 'merged'; content: string }
   | { decision: 'cancel' };
 
-export type WriteConflictCallback = (vaultPath: string, signal?: AbortSignal) => Promise<boolean>;
+export type WriteConflictCallback = (
+  vaultPath: string,
+  signal?: AbortSignal,
+  onDecline?: () => void,
+) => Promise<boolean>;
 export type TextConflictCallback = (
   vaultPath: string,
   panes: ThreeWayPanes,
   signal?: AbortSignal,
+  onDecline?: () => void,
 ) => Promise<TextConflictDecision>;
 
 export interface ConnectedWriteRequest {
@@ -114,7 +119,7 @@ export class ConflictResolver {
           ancestor: ancestor.content,
           mine:     mine.toString('utf8'),
           theirs:   theirsBuf.toString('utf8'),
-        }, request?.signal).catch(() => ({ decision: 'cancel' as const }));
+        }, request?.signal, request?.onDecline).catch(() => ({ decision: 'cancel' as const }));
         const decision = await waitForDecision(prompt, request?.signal);
         request?.checkConnected();
 
@@ -167,7 +172,7 @@ export class ConflictResolver {
       request?.onDecline?.();
       throw originalError;
     }
-    const prompt = this.onWriteConflict(normalizedPath, request?.signal).catch(() => false);
+    const prompt = this.onWriteConflict(normalizedPath, request?.signal, request?.onDecline).catch(() => false);
     const overwrite = await waitForDecision(prompt, request?.signal);
     request?.checkConnected();
     if (!overwrite) {

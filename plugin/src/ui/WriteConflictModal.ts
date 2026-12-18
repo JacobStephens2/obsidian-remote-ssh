@@ -29,11 +29,12 @@ export class WriteConflictModal extends Modal {
    * modal via Escape or backdrop click is treated as Cancel so the
    * promise always settles.
    */
-  prompt(): Promise<boolean> {
+  prompt(onChoice?: (overwrite: boolean) => void): Promise<boolean> {
     return new Promise<boolean>((resolve) => {
       this.onChoice = (overwrite) => {
         if (this.resolved) return;
         this.resolved = true;
+        onChoice?.(overwrite);
         resolve(overwrite);
       };
       this.open();

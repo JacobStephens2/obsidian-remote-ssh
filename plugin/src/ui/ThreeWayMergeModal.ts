@@ -64,9 +64,12 @@ export class ThreeWayMergeModal extends Modal {
     super(app);
   }
 
-  prompt(): Promise<ThreeWayDecision> {
+  prompt(onChoice?: (decision: ThreeWayDecision) => void): Promise<ThreeWayDecision> {
     return new Promise(resolve => {
-      this.resolveDecision = resolve;
+      this.resolveDecision = decision => {
+        onChoice?.(decision);
+        resolve(decision);
+      };
       this.open();
     });
   }

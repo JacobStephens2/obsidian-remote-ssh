@@ -719,6 +719,135 @@ describe('AdapterManager filesystem lifetime', () => {
   });
 });
 
+it('reopens with the confirmed append durably completed after a partial tombstone write', async () => {
+  let injected = false;
+  const queueDisk = {
+    ...fs.promises,
+    appendFile: async (...args: Parameters<typeof fs.promises.appendFile>) => {
+      const line = args[1];
+      if (!injected && typeof line === 'string' && line.includes('"type":"completed","id":1')) {
+        injected = true;
+        await fs.promises.appendFile(args[0], line.slice(0, 18), 'utf8');
+        throw Object.assign(new Error('disk full after short write'), { code: 'ENOSPC' });
+      }
+      await fs.promises.appendFile(...args);
+    },
+  };
+  const h = harness({}, false, true, queueDisk);
+  const queueDir = path.join(h.root, '.custom', 'plugins', 'remote-ssh', 'queue');
+  const queue = await OfflineQueue.open(queueDir);
+  await queue.enqueue({ kind: 'append', path: 'note.md', contentBase64: 'IQ==' });
+  const second = await queue.enqueue({ kind: 'write', path: 'second.md', contentBase64: 'dHdv' });
+  let content = Buffer.from('warm');
+  h.remote.readBinary.mockImplementation(async () => content);
+  h.remote.writeBinary.mockImplementation(async (p, data) => {
+    if (p.endsWith('/second.md')) throw new Error('retry next time');
+    content = data;
+  });
+
+  expect(await h.mgr.patch()).toBe(true);
+  await h.mgr.replayOfflineQueue('after-connect');
+  expect(injected).toBe(true);
+  expect(h.remote.writeBinary.mock.calls.map(([p]) => p)).toEqual(['/remote/note.md']);
+
+  const run = {};
+  h.mgr.pauseForReconnect(run);
+  await h.mgr.handoffReconnect(run, h.conn.getAdapterTransport());
+  expect(h.mgr.finishReconnect(run)).toBe(true);
+  await h.mgr.replayOfflineQueue('after-reconnect');
+
+  expect(content.toString()).toBe('warm!');
+  expect(h.remote.writeBinary.mock.calls.map(([p]) => p)).toEqual(['/remote/note.md', '/remote/second.md']);
+  expect((await OfflineQueue.open(queueDir)).pending().map(entry => entry.id)).toEqual([second]);
+});
+
+it('keeps a confirmed append completed if the local materialized-note stat fails', async () => {
+  const h = harness();
+  const target = path.join(h.root, 'note.md');
+  let failLocalStat = false;
+  const physicalStat = h.surface.statSync;
+  h.surface.statSync = ((...args: Parameters<typeof fs.statSync>) => {
+    if (failLocalStat && args[0] === target) {
+      throw Object.assign(new Error('local note stat failed'), { code: 'EIO' });
+    }
+    return physicalStat(...args);
+  }) as typeof fs.statSync;
+  const queueDir = path.join(h.root, '.custom', 'plugins', 'remote-ssh', 'queue');
+  const queue = await OfflineQueue.open(queueDir);
+  await queue.enqueue({ kind: 'append', path: 'note.md', contentBase64: 'IQ==' });
+  let content = Buffer.from('warm');
+  h.remote.readBinary.mockImplementation(async () => content);
+  h.remote.writeBinary.mockImplementation(async (_p, data) => {
+    content = data;
+    failLocalStat = true;
+  });
+
+  expect(await h.mgr.patch()).toBe(true);
+  expect(await h.mgr.dataAdapter!.materializeAsync('note.md')).toBe(true);
+  try {
+    await h.mgr.replayOfflineQueue('after-connect');
+  } finally {
+    failLocalStat = false;
+  }
+
+  expect(content.toString()).toBe('warm!');
+  expect(h.remote.writeBinary).toHaveBeenCalledOnce();
+  expect((await OfflineQueue.open(queueDir)).pending()).toEqual([]);
+});
+
+it('acknowledges a cancel chosen while current when recovery starts before the modal promise unwinds', async () => {
+  const h = harness({}, false);
+  const queueDir = path.join(h.root, '.custom', 'plugins', 'remote-ssh', 'queue');
+  const queue = await OfflineQueue.open(queueDir);
+  await queue.enqueue({ kind: 'writeBinary', path: 'note.md', contentBase64: 'IQ==', expectedMtime: 1 });
+  const cancelReady = deferred<() => void>();
+  function makeElement(_tag?: string, options?: { text?: string }) {
+    const element = {
+      appendChild() {}, appendText() {}, empty() {}, setText() {},
+      createDiv: makeElement, createEl: makeElement, onclick: undefined as (() => void) | undefined,
+    };
+    if (options?.text === 'Cancel') cancelReady.resolve(() => element.onclick!());
+    return element;
+  }
+  vi.stubGlobal('document', { createElement: makeElement });
+  h.remote.writeBinary.mockRejectedValueOnce(Object.assign(new Error('precondition failed'), { code: -32020 }));
+
+  expect(await h.mgr.patch()).toBe(true);
+  const replay = h.mgr.replayOfflineQueue('after-connect');
+  const clickCancel = await cancelReady.promise;
+  expect(h.mgr.dataAdapter!.isReconnecting()).toBe(false);
+  clickCancel();
+  queueMicrotask(() => h.mgr.pauseForReconnect({}));
+  await replay;
+  expect(h.mgr.dataAdapter!.isReconnecting()).toBe(true);
+  expect(h.remote.writeBinary).toHaveBeenCalledOnce();
+  expect((await OfflineQueue.open(queueDir)).pending()).toEqual([]);
+});
+
+it('persists an acknowledgement retried after a partial journal append', async () => {
+  let failCompletion = true;
+  const queueDisk = { ...fs.promises, appendFile: async (...args: Parameters<typeof fs.promises.appendFile>) => {
+    const [file, data, options] = args;
+    if (failCompletion && typeof data === 'string' && data.includes('"type":"completed"')) {
+      failCompletion = false;
+      await fs.promises.appendFile(file, data.slice(0, 10), options);
+      throw Object.assign(new Error('disk filled during append'), { code: 'ENOSPC' });
+    }
+    await fs.promises.appendFile(...args);
+  } };
+  const h = harness({}, false, true, queueDisk);
+  const queueDir = path.join(h.root, '.custom', 'plugins', 'remote-ssh', 'queue');
+  const queue = await OfflineQueue.open(queueDir);
+  await queue.enqueue({ kind: 'append', path: 'note.md', contentBase64: 'IQ==' });
+  expect(await h.mgr.patch()).toBe(true);
+  await h.mgr.replayOfflineQueue('after-connect');
+  h.mgr.restore();
+  expect(await h.mgr.patch()).toBe(true);
+  await h.mgr.replayOfflineQueue('after-connect');
+  expect(h.remote.writeBinary).toHaveBeenCalledOnce();
+  expect((await OfflineQueue.open(queueDir)).pending()).toEqual([]);
+});
+
 it('closes a replay conflict prompt on retirement and leaves the edit pending', async () => {
   const h = harness({}, false);
   const queueDir = path.join(h.root, '.custom', 'plugins', 'remote-ssh', 'queue');

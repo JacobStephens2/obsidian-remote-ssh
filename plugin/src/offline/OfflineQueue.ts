@@ -78,6 +78,7 @@ export class OfflineQueue {
   private bytesUsed = 0;
   /** Bytes currently on disk in the log file (incl. tombstones, pre-compaction). */
   private logFileBytes = 0;
+  private needsRewrite = false;
   private mutations: Promise<unknown> = Promise.resolve();
 
   private constructor(dir: string, maxBytes: number) {
@@ -117,10 +118,9 @@ export class OfflineQueue {
       );
     }
     this.nextId++;
-    await fs.appendFile(this.logFile, line + '\n', 'utf8');
+    await this.appendRecord(line, lineBytes);
     this.pendingMap.set(entry.id, entry);
     this.bytesUsed += lineBytes;
-    this.logFileBytes += lineBytes + 1; // +1 for newline
     return entry.id;
   }
 
@@ -150,8 +150,7 @@ export class OfflineQueue {
     const entry = this.pendingMap.get(id);
     if (!entry) return;
     const tombstone = serialiseTombstone(id);
-    await fs.appendFile(this.logFile, tombstone + '\n', 'utf8');
-    this.logFileBytes += byteLengthUtf8(tombstone) + 1;
+    await this.appendRecord(tombstone);
     this.pendingMap.delete(id);
     this.bytesUsed -= byteLengthUtf8(serialiseOp(entry));
     if (this.bytesUsed < 0) this.bytesUsed = 0;
@@ -195,6 +194,19 @@ export class OfflineQueue {
     return result;
   }
 
+  private async appendRecord(line: string, bytes = byteLengthUtf8(line)): Promise<void> {
+    // An append can fail after writing a fragment. Repair it before the
+    // next record so a reopened queue can read that record on its own line.
+    if (this.needsRewrite) await this.rewriteLog(this.pending());
+    try {
+      await fs.appendFile(this.logFile, line + '\n', 'utf8');
+    } catch (e) {
+      this.needsRewrite = true;
+      throw e;
+    }
+    this.logFileBytes += bytes + 1;
+  }
+
   private async replayLog(): Promise<void> {
     let raw: string;
     try {
@@ -208,6 +220,7 @@ export class OfflineQueue {
     }
     this.logFileBytes = byteLengthUtf8(raw);
     if (raw.length === 0) return;
+    this.needsRewrite = !raw.endsWith('\n');
 
     let lineNo = 0;
     for (const rawLine of raw.split('\n')) {
@@ -286,6 +299,7 @@ export class OfflineQueue {
       }
     }
     this.logFileBytes = byteLengthUtf8(body);
+    this.needsRewrite = false;
   }
 }
 

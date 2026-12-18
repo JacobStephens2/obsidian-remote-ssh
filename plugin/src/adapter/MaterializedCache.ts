@@ -199,7 +199,13 @@ export class MaterializedCache {
       this.forget(rel);
       return;
     }
-    const now = this.deps.statFile(abs);
+    let now: MaterializedStat | null;
+    try {
+      now = this.deps.statFile(abs);
+    } catch (e) {
+      logger.warn(`MaterializedCache: could not inspect "${rel}" for eviction (${errorMessage(e)})`);
+      return;
+    }
     if (now && (now.size !== known.size || now.mtimeMs !== known.mtimeMs)) {
       logger.info(
         `MaterializedCache: "${rel}" changed on disk since it was materialised — ` +

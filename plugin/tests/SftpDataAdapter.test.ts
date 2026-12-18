@@ -840,7 +840,7 @@ describe('SftpDataAdapter (read-side)', () => {
       );
       await adapter.read('note.md'); // primes mtime
       await adapter.write('note.md', 'force');
-      expect(onConflict).toHaveBeenCalledWith('note.md', undefined);
+      expect(onConflict).toHaveBeenCalledWith('note.md', undefined, undefined);
       expect(writeCalls).toHaveLength(2);
       expect(writeCalls[0].expected).toBeDefined();
       expect(writeCalls[1].expected).toBeUndefined();
@@ -855,7 +855,7 @@ describe('SftpDataAdapter (read-side)', () => {
       );
       await adapter.read('note.md');
       await expect(adapter.write('note.md', 'no')).rejects.toMatchObject({ code: -32020 });
-      expect(onConflict).toHaveBeenCalledWith('note.md', undefined);
+      expect(onConflict).toHaveBeenCalledWith('note.md', undefined, undefined);
     });
 
     it('rethrows when there is no onWriteConflict callback', async () => {
@@ -1340,7 +1340,7 @@ describe('SftpDataAdapter (offline queue while reconnecting)', () => {
 
     expect(onText).toHaveBeenCalledExactlyOnceWith('note.md', {
       ancestor: 'original', mine: 'offline edit', theirs: 'remote edit',
-    }, expect.any(AbortSignal));
+    }, expect.any(AbortSignal), expect.any(Function));
     expect(fake.files['/v/note.md'].data.toString()).toBe('remote edit');
     expect(fake.spies.writeBinary).toHaveBeenCalledTimes(1);
     expect(reflectWrite).not.toHaveBeenCalled();

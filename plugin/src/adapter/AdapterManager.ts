@@ -32,9 +32,13 @@ import { logger } from '../util/logger';
 import { errorMessage } from '../util/errorMessage';
 import * as path from 'path';
 
-function promptConflict<T>(modal: { prompt(): Promise<T>; close(): void }, signal?: AbortSignal): Promise<T> {
+function promptConflict<T>(
+  modal: { prompt(onChoice?: (choice: T) => void): Promise<T>; close(): void },
+  signal?: AbortSignal,
+  onChoice?: (choice: T) => void,
+): Promise<T> {
   signal?.throwIfAborted();
-  const decision = modal.prompt();
+  const decision = modal.prompt(onChoice);
   if (!signal) return decision;
   const dismiss = () => modal.close();
   signal.addEventListener('abort', dismiss, { once: true });
@@ -308,8 +312,14 @@ export class AdapterManager {
       fsClient,
       this.readCache,
       this.ancestorTracker,
-      (vaultPath, panes, signal) => promptConflict(new ThreeWayMergeModal(this.app, { path: vaultPath, ...panes }), signal),
-      (vaultPath, signal) => promptConflict(new WriteConflictModal(this.app, vaultPath), signal),
+      (vaultPath, panes, signal, onDecline) => promptConflict(
+        new ThreeWayMergeModal(this.app, { path: vaultPath, ...panes }), signal,
+        choice => { if (choice.decision === 'cancel' || choice.decision === 'keep-theirs') onDecline?.(); },
+      ),
+      (vaultPath, signal, onDecline) => promptConflict(
+        new WriteConflictModal(this.app, vaultPath), signal,
+        overwrite => { if (!overwrite) onDecline?.(); },
+      ),
     );
     this._dataAdapter = new SftpDataAdapter(
       fsClient,

@@ -609,43 +609,23 @@ export class SftpDataAdapter {
   async append(normalizedPath: string, data: string, options?: DataWriteOptions): Promise<void> {
     const __t1 = perfTracer.begin('S.adp');
     try {
-      if (this.reconnecting) {
-        // Read locally (cache-only via readBuffer's reconnecting branch),
-        // splice, then queue as a full write. Reading + writing as
-        // separate ops would explode the queue size when the editor
-        // appends in a tight loop.
-        let existing = '';
-        try { existing = await this.read(normalizedPath); }
-        catch { /* file did not exist; start empty so append acts like create */ }
-        await this.queueOrThrowText(normalizedPath, existing + data);
-        return;
-      }
-      let existing = '';
-      try { existing = await this.read(normalizedPath); }
-      catch { /* file did not exist; start empty so append acts like create */ }
-      await this.write(normalizedPath, existing + data, options);
+      const queued = this.reconnecting;
+      // Offline appends use the cached prefix and enqueue a full write.
+      const merged = (await this.appendContent(normalizedPath, Buffer.from(data), true)).toString('utf8');
+      if (queued) await this.queueOrThrowText(normalizedPath, merged);
+      else await this.write(normalizedPath, merged, options);
     } finally {
       perfTracer.end(__t1, { op: 'append', path: normalizedPath, bytes: data.length });
     }
   }
 
-  async appendBinary(normalizedPath: string, data: ArrayBuffer, options?: DataWriteOptions): Promise<void> {
+  async appendBinary(normalizedPath: string, data: ArrayBuffer, _options?: DataWriteOptions): Promise<void> {
     const __t1 = perfTracer.begin('S.adp');
     try {
-      if (this.reconnecting) {
-        let existing: Buffer;
-        try { existing = await this.readBuffer(normalizedPath); }
-        catch { existing = Buffer.alloc(0); }
-        const merged = Buffer.concat([existing, Buffer.from(data)]);
-        await this.queueOrThrowBinary(normalizedPath, merged);
-        return;
-      }
-      let existing: Buffer;
-      try { existing = await this.readBuffer(normalizedPath); }
-      catch { existing = Buffer.alloc(0); }
-      const merged = Buffer.concat([existing, Buffer.from(data)]);
-      await this.writeBuffer(normalizedPath, merged, false);
-      void options;
+      const queued = this.reconnecting;
+      const merged = await this.appendContent(normalizedPath, Buffer.from(data), false);
+      if (queued) await this.queueOrThrowBinary(normalizedPath, merged);
+      else await this.writeBuffer(normalizedPath, merged, false);
     } finally {
       perfTracer.end(__t1, { op: 'appendBinary', path: normalizedPath, bytes: data.byteLength });
     }
@@ -724,11 +704,7 @@ export class SftpDataAdapter {
    * matches the desktop behaviour).
    */
   async trashLocal(normalizedPath: string): Promise<void> {
-    // Implemented as a rename under .trash/; the rename method
-    // already handles the reconnecting → queue path on its own, so we
-    // just delegate.
-    const trashedPath = '.trash/' + normalizedPath;
-    await this.rename(normalizedPath, trashedPath);
+    await this.rename(normalizedPath, localTrashPath(normalizedPath));
   }
 
   // ─── internals ───────────────────────────────────────────────────────────
@@ -755,9 +731,10 @@ export class SftpDataAdapter {
    */
   async replayQueuedOp(op: QueuedOp, signal = new AbortController().signal): Promise<ReplayOutcome> {
     let declined = false;
+    const connected = this.connectedRequest(signal);
     const request: ConnectedWriteRequest = {
-      ...this.connectedRequest(signal),
-      onDecline: () => { declined = true; },
+      ...connected,
+      onDecline: () => { if (connected.isCurrent()) declined = true; },
     };
     try {
       switch (op.kind) {
@@ -767,16 +744,12 @@ export class SftpDataAdapter {
           await this.writeBuffer(op.path, data, op.kind === 'write', { expectedMtime: op.expectedMtime, request });
           break;
         }
-        case 'append': {
-          const existing = await readRemoteFileIfPresent(() => this.readText(op.path, request.checkConnected));
-          const tail = Buffer.from(op.contentBase64, 'base64').toString('utf8');
-          await this.writeBuffer(op.path, Buffer.from((existing ?? '') + tail), true, { request });
-          break;
-        }
+        case 'append':
         case 'appendBinary': {
-          const existing = await readRemoteFileIfPresent(() => this.readBuffer(op.path, request.checkConnected));
+          const isText = op.kind === 'append';
           const tail = Buffer.from(op.contentBase64, 'base64');
-          await this.writeBuffer(op.path, existing ? Buffer.concat([existing, tail]) : tail, false, { request });
+          const merged = await this.appendContent(op.path, isText ? Buffer.from(tail.toString('utf8')) : tail, isText, request);
+          await this.writeBuffer(op.path, merged, isText, { request });
           break;
         }
         default:
@@ -786,6 +759,18 @@ export class SftpDataAdapter {
     } catch (e) {
       return declined ? { result: 'conflict' } : { result: 'error', message: errorMessage(e) };
     }
+  }
+
+  private async appendContent(
+    path: string, tail: Buffer, isText: boolean, request?: ConnectedWriteRequest,
+  ): Promise<Buffer> {
+    const read = async () => isText
+      ? Buffer.from(await this.readText(path, request?.checkConnected))
+      : this.readBuffer(path, request?.checkConnected);
+    // Replay needs a confirmed prefix or confirmed absence before writing.
+    // Ordinary appends retain their existing handling of unreadable files.
+    const existing = await (request ? readRemoteFileIfPresent(read) : read().catch(() => null));
+    return existing ? Buffer.concat([existing, tail]) : tail;
   }
 
   // ─── offline queue helpers (E2-β) ──────────────────────────────────────
@@ -839,60 +824,79 @@ export class SftpDataAdapter {
   /** Apply metadata mutations and publish their effects through the same path as live edits. */
   private async mutate(op: QueuedMutation, request?: ConnectedWriteRequest): Promise<void> {
     if (op.kind === 'trashLocal') {
-      return this.mutate({ kind: 'rename', oldPath: op.path, newPath: '.trash/' + op.path }, request);
+      return this.mutate({ kind: 'rename', oldPath: op.path, newPath: localTrashPath(op.path) }, request);
     }
     const checkConnected = request?.checkConnected;
     checkConnected?.();
     const { client, reconnecting: queued } = this;
-    const remote = this.toRemote(op.kind === 'rename' ? op.newPath : op.kind === 'copy' ? op.dstPath : op.path);
-    const source = op.kind === 'rename' || op.kind === 'copy'
-      ? this.toRemote(op.kind === 'rename' ? op.oldPath : op.srcPath)
-      : undefined;
-
-    if (queued) {
-      if (!this.offlineQueue) throw reconnectingError();
-      await this.offlineQueue.enqueue(op);
-    } else {
-      switch (op.kind) {
-        case 'mkdir': await client.mkdirp(remote, checkConnected); break;
-        case 'remove': await client.remove(remote); break;
-        case 'rmdir': await client.rmdir(remote, op.recursive, checkConnected); break;
-        case 'rename':
-        case 'copy':
-          await client.mkdirp(parentDirRemote(remote), checkConnected);
-          checkConnected?.();
-          if (op.kind === 'rename') await client.rename(source!, remote);
-          else await client.copy(source!, remote, checkConnected);
-          break;
+    const apply = async (remoteMutation: () => Promise<void>) => {
+      if (queued) {
+        if (!this.offlineQueue) throw reconnectingError();
+        await this.offlineQueue.enqueue(op);
+      } else {
+        await remoteMutation();
       }
-    }
-    if (request && !request.isCurrent()) return;
+    };
+    const ensureParent = (remote: string) => client.mkdirp(parentDirRemote(remote), checkConnected);
+    const canPublish = () => !request || request.isCurrent();
+    const canReflect = () => !queued && !this.reconnecting;
 
-    const publish = !queued && !this.reconnecting;
     switch (op.kind) {
-      case 'mkdir':
-        if (!queued) this.dirCache.invalidate(parentDirRemote(remote));
-        if (publish) this.applied([op.path], r => r.reflectMkdir(op.path));
+      case 'mkdir': {
+        const remote = this.toRemote(op.path);
+        await apply(() => client.mkdirp(remote, checkConnected));
+        if (!canPublish()) return;
+        if (!queued) {
+          this.dirCache.invalidate(parentDirRemote(remote));
+          this.applied([op.path], r => r.reflectMkdir(op.path));
+        }
         break;
-      case 'remove':
+      }
+      case 'remove': {
+        const remote = this.toRemote(op.path);
+        await apply(() => client.remove(remote));
+        if (!canPublish()) return;
         this.invalidatePath(remote);
         this.ancestorTracker?.invalidate(op.path);
-        if (publish) this.applied([op.path], r => r.reflectRemove(op.path));
+        if (canReflect()) this.applied([op.path], r => r.reflectRemove(op.path));
         break;
-      case 'rmdir':
+      }
+      case 'rmdir': {
+        const remote = this.toRemote(op.path);
+        await apply(() => client.rmdir(remote, op.recursive, checkConnected));
+        if (!canPublish()) return;
         this.invalidateTree(remote);
-        if (publish) this.applied([op.path], r => r.reflectRemove(op.path));
+        if (canReflect()) this.applied([op.path], r => r.reflectRemove(op.path));
         break;
-      case 'rename':
-        this.invalidateTree(source!);
+      }
+      case 'rename': {
+        const source = this.toRemote(op.oldPath);
+        const remote = this.toRemote(op.newPath);
+        await apply(async () => {
+          await ensureParent(remote);
+          checkConnected?.();
+          await client.rename(source, remote);
+        });
+        if (!canPublish()) return;
+        this.invalidateTree(source);
         this.invalidatePath(remote);
         this.ancestorTracker?.invalidate(op.oldPath);
         // Watchers may split a rename into delete(old) + create(new).
-        if (publish) this.applied([op.oldPath, op.newPath], r => r.reflectRename(op.oldPath, op.newPath));
+        if (canReflect()) this.applied([op.oldPath, op.newPath], r => r.reflectRename(op.oldPath, op.newPath));
         break;
-      case 'copy':
+      }
+      case 'copy': {
+        const source = this.toRemote(op.srcPath);
+        const remote = this.toRemote(op.dstPath);
+        await apply(async () => {
+          await ensureParent(remote);
+          checkConnected?.();
+          await client.copy(source, remote, checkConnected);
+        });
+        if (!canPublish()) return;
         this.invalidatePath(remote);
         break;
+      }
     }
   }
 
@@ -1188,6 +1192,10 @@ export class SftpDataAdapter {
     if (this.remoteBasePath === '/') return '/' + vaultRelative;
     return `${this.remoteBasePath}/${vaultRelative}`;
   }
+}
+
+function localTrashPath(path: string): string {
+  return '.trash/' + path;
 }
 
 /**
