@@ -36,6 +36,7 @@ import type { RemoteEntry, RemoteStat } from '../types';
 import type { AncestorTracker } from '../conflict/AncestorTracker';
 import type { ConflictResolver, ConnectedWriteRequest } from '../conflict/ConflictResolver';
 import type { OfflineQueue, QueuedOp } from '../offline/OfflineQueue';
+import type { ReplayOutcome } from '../offline/QueueReplayer';
 import type { TransferTracker } from '../util/TransferTracker';
 import { logger } from '../util/logger';
 import { perfTracer } from '../util/PerfTracer';
@@ -43,6 +44,8 @@ import { isPreconditionFailed } from '../proto/rpcError';
 import { errorMessage } from "../util/errorMessage";
 
 export type { ThreeWayPanes, TextConflictDecision } from '../conflict/ConflictResolver';
+
+type QueuedMutation = Exclude<QueuedOp, { contentBase64: string }>;
 
 export function toObsidianStat(stat: RemoteStat): Stat {
   return {
@@ -507,7 +510,7 @@ export class SftpDataAdapter {
   }
 
   readDeviceSetting(normalizedPath: string, signal: AbortSignal): Promise<string | null> {
-    return readRemoteFileIfPresent(() => this.readText(normalizedPath, this.connectedGuard(signal)));
+    return readRemoteFileIfPresent(() => this.readText(normalizedPath, this.connectedRequest(signal).checkConnected));
   }
 
   private async readText(normalizedPath: string, checkConnected?: () => void): Promise<string> {
@@ -579,16 +582,14 @@ export class SftpDataAdapter {
 
   /** Back up a snapshot that is already on the shadow disk. */
   async writeDeviceSetting(normalizedPath: string, data: string, signal: AbortSignal): Promise<string> {
-    const checkConnected = this.connectedGuard(signal);
     const request: ConnectedWriteRequest = {
-      signal,
-      checkConnected,
+      ...this.connectedRequest(signal),
       validateMerge: (content) => { JSON.parse(content); },
     };
     const committed = await this.writeBuffer(
       normalizedPath, Buffer.from(data, 'utf8'), true, { request, mirrorConfig: false },
     );
-    checkConnected();
+    request.checkConnected();
     return committed.toString('utf8');
   }
 
@@ -677,93 +678,34 @@ export class SftpDataAdapter {
     }
   }
 
-  async mkdir(normalizedPath: string): Promise<void> {
-    if (this.reconnecting) {
-      await this.queueOrThrowMutation({ kind: 'mkdir', path: normalizedPath });
-      return;
-    }
-    const remote = this.toRemote(normalizedPath);
-    await this.client.mkdirp(remote);
-    this.dirCache.invalidate(parentDirRemote(remote));
-    this.applied([normalizedPath], r => r.reflectMkdir(normalizedPath));
+  mkdir(normalizedPath: string): Promise<void> {
+    return this.mutate({ kind: 'mkdir', path: normalizedPath });
   }
 
   async remove(normalizedPath: string): Promise<void> {
     const __t1 = perfTracer.begin('S.adp');
     try {
-      const remote = this.toRemote(normalizedPath);
-      if (this.reconnecting) {
-        await this.queueOrThrowMutation({ kind: 'remove', path: normalizedPath });
-      } else {
-        await this.client.remove(remote);
-      }
-      this.invalidatePath(remote);
-      this.ancestorTracker?.invalidate(normalizedPath);
-      // Reflect only when the delete actually hit the remote. While
-      // reconnecting the op is merely queued; mirroring the model now
-      // would drop the entry locally even though the file still
-      // exists remotely, and a failed replay would leave them
-      // permanently diverged (the QueueReplayer path does not
-      // re-reflect).
-      if (!this.reconnecting) this.applied([normalizedPath], r => r.reflectRemove(normalizedPath));
+      await this.mutate({ kind: 'remove', path: normalizedPath });
     } finally {
       perfTracer.end(__t1, { op: 'remove', path: normalizedPath });
     }
   }
 
-  async rmdir(normalizedPath: string, recursive: boolean): Promise<void> {
-    const remote = this.toRemote(normalizedPath);
-    if (this.reconnecting) {
-      await this.queueOrThrowMutation({ kind: 'rmdir', path: normalizedPath, recursive });
-    } else {
-      await this.client.rmdir(remote, recursive);
-      // AncestorTracker doesn't have prefix invalidation today; in
-      // practice rmdir kills folders that the user wasn't editing as
-      // text, so the stale entries (if any) just live until LRU pushes
-      // them out. Cheap to add later if it ever matters.
-    }
-    this.invalidateTree(remote);
-    // See `remove`: only mirror once the rmdir actually applied.
-    if (!this.reconnecting) this.applied([normalizedPath], r => r.reflectRemove(normalizedPath));
+  rmdir(normalizedPath: string, recursive: boolean): Promise<void> {
+    return this.mutate({ kind: 'rmdir', path: normalizedPath, recursive });
   }
 
   async rename(oldPath: string, newPath: string): Promise<void> {
     const __t1 = perfTracer.begin('S.adp');
     try {
-      const oldRemote = this.toRemote(oldPath);
-      const newRemote = this.toRemote(newPath);
-      if (this.reconnecting) {
-        await this.queueOrThrowMutation({ kind: 'rename', oldPath, newPath });
-      } else {
-        await this.client.mkdirp(parentDirRemote(newRemote));
-        await this.client.rename(oldRemote, newRemote);
-      }
-      this.invalidateTree(oldRemote);
-      this.invalidatePath(newRemote);
-      // Keep the ancestor for `newPath` if one happens to exist (e.g.
-      // rename onto an open file) — the user's edit cycle is against
-      // whatever they last read at that path, regardless of how the
-      // file got there.
-      this.ancestorTracker?.invalidate(oldPath);
-      // See `remove`: only mirror once the rename actually applied.
-      // Echo both paths — some watchers split a rename into
-      // delete(old) + create(new).
-      if (!this.reconnecting) this.applied([oldPath, newPath], r => r.reflectRename(oldPath, newPath));
+      await this.mutate({ kind: 'rename', oldPath, newPath });
     } finally {
       perfTracer.end(__t1, { op: 'rename', path: oldPath, newPath });
     }
   }
 
-  async copy(oldPath: string, newPath: string): Promise<void> {
-    const newRemote = this.toRemote(newPath);
-    if (this.reconnecting) {
-      await this.queueOrThrowMutation({ kind: 'copy', srcPath: oldPath, dstPath: newPath });
-    } else {
-      const oldRemote = this.toRemote(oldPath);
-      await this.client.mkdirp(parentDirRemote(newRemote));
-      await this.client.copy(oldRemote, newRemote);
-    }
-    this.invalidatePath(newRemote);
+  copy(oldPath: string, newPath: string): Promise<void> {
+    return this.mutate({ kind: 'copy', srcPath: oldPath, dstPath: newPath });
   }
 
   /**
@@ -811,62 +753,38 @@ export class SftpDataAdapter {
    *   - `error` — anything else (network, permission, etc.). The
    *     queue entry stays pending so the next reconnect can retry.
    */
-  async replayQueuedOp(op: QueuedOp): Promise<{ result: 'ok' } | { result: 'conflict' } | { result: 'error'; message: string }> {
-    if (this.reconnecting) {
-      return { result: 'error', message: 'replayQueuedOp called while reconnecting' };
-    }
+  async replayQueuedOp(op: QueuedOp, signal = new AbortController().signal): Promise<ReplayOutcome> {
+    let declined = false;
+    const request: ConnectedWriteRequest = {
+      ...this.connectedRequest(signal),
+      onDecline: () => { declined = true; },
+    };
     try {
       switch (op.kind) {
-        case 'write': {
-          const data = Buffer.from(op.contentBase64, 'base64');
-          await this.writeBuffer(op.path, data, true, { expectedMtime: op.expectedMtime });
-          return { result: 'ok' };
-        }
+        case 'write':
         case 'writeBinary': {
           const data = Buffer.from(op.contentBase64, 'base64');
-          await this.writeBuffer(op.path, data, false, { expectedMtime: op.expectedMtime });
-          return { result: 'ok' };
+          await this.writeBuffer(op.path, data, op.kind === 'write', { expectedMtime: op.expectedMtime, request });
+          break;
         }
         case 'append': {
-          const data = Buffer.from(op.contentBase64, 'base64').toString('utf8');
-          await this.append(op.path, data);
-          return { result: 'ok' };
+          const existing = await readRemoteFileIfPresent(() => this.readText(op.path, request.checkConnected));
+          const tail = Buffer.from(op.contentBase64, 'base64').toString('utf8');
+          await this.writeBuffer(op.path, Buffer.from((existing ?? '') + tail), true, { request });
+          break;
         }
         case 'appendBinary': {
-          const data = Buffer.from(op.contentBase64, 'base64');
-          const ab = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
-          await this.appendBinary(op.path, ab);
-          return { result: 'ok' };
+          const existing = await readRemoteFileIfPresent(() => this.readBuffer(op.path, request.checkConnected));
+          const tail = Buffer.from(op.contentBase64, 'base64');
+          await this.writeBuffer(op.path, existing ? Buffer.concat([existing, tail]) : tail, false, { request });
+          break;
         }
-        case 'mkdir':
-          await this.mkdir(op.path);
-          return { result: 'ok' };
-        case 'remove':
-          await this.remove(op.path);
-          return { result: 'ok' };
-        case 'rmdir':
-          await this.rmdir(op.path, op.recursive);
-          return { result: 'ok' };
-        case 'rename':
-          await this.rename(op.oldPath, op.newPath);
-          return { result: 'ok' };
-        case 'copy':
-          await this.copy(op.srcPath, op.dstPath);
-          return { result: 'ok' };
-        case 'trashLocal':
-          await this.trashLocal(op.path);
-          return { result: 'ok' };
+        default:
+          await this.mutate(op, request);
       }
+      return { result: 'ok' };
     } catch (e) {
-      const msg = errorMessage(e);
-      // The 3-way merge path's `cancel` and `keep-theirs` branches
-      // rethrow the original PreconditionFailed; treat that as a
-      // user-driven decision rather than an error so the queue can
-      // mark the entry done and move on.
-      if (isPreconditionFailed(e)) {
-        return { result: 'conflict' };
-      }
-      return { result: 'error', message: msg };
+      return declined ? { result: 'conflict' } : { result: 'error', message: errorMessage(e) };
     }
   }
 
@@ -918,14 +836,64 @@ export class SftpDataAdapter {
     this.readCache.put(remote, buf, synthMtime);
   }
 
-  /**
-   * Append a non-write mutation (mkdir / remove / rmdir / rename /
-   * copy) to the offline queue. Cache invalidation lives in each
-   * caller because the right invalidation differs by op shape.
-   */
-  private async queueOrThrowMutation(op: QueuedOp): Promise<void> {
-    if (!this.offlineQueue) throw reconnectingError();
-    await this.offlineQueue.enqueue(op);
+  /** Apply metadata mutations and publish their effects through the same path as live edits. */
+  private async mutate(op: QueuedMutation, request?: ConnectedWriteRequest): Promise<void> {
+    if (op.kind === 'trashLocal') {
+      return this.mutate({ kind: 'rename', oldPath: op.path, newPath: '.trash/' + op.path }, request);
+    }
+    const checkConnected = request?.checkConnected;
+    checkConnected?.();
+    const { client, reconnecting: queued } = this;
+    const remote = this.toRemote(op.kind === 'rename' ? op.newPath : op.kind === 'copy' ? op.dstPath : op.path);
+    const source = op.kind === 'rename' || op.kind === 'copy'
+      ? this.toRemote(op.kind === 'rename' ? op.oldPath : op.srcPath)
+      : undefined;
+
+    if (queued) {
+      if (!this.offlineQueue) throw reconnectingError();
+      await this.offlineQueue.enqueue(op);
+    } else {
+      switch (op.kind) {
+        case 'mkdir': await client.mkdirp(remote, checkConnected); break;
+        case 'remove': await client.remove(remote); break;
+        case 'rmdir': await client.rmdir(remote, op.recursive, checkConnected); break;
+        case 'rename':
+        case 'copy':
+          await client.mkdirp(parentDirRemote(remote), checkConnected);
+          checkConnected?.();
+          if (op.kind === 'rename') await client.rename(source!, remote);
+          else await client.copy(source!, remote, checkConnected);
+          break;
+      }
+    }
+    if (request && !request.isCurrent()) return;
+
+    const publish = !queued && !this.reconnecting;
+    switch (op.kind) {
+      case 'mkdir':
+        if (!queued) this.dirCache.invalidate(parentDirRemote(remote));
+        if (publish) this.applied([op.path], r => r.reflectMkdir(op.path));
+        break;
+      case 'remove':
+        this.invalidatePath(remote);
+        this.ancestorTracker?.invalidate(op.path);
+        if (publish) this.applied([op.path], r => r.reflectRemove(op.path));
+        break;
+      case 'rmdir':
+        this.invalidateTree(remote);
+        if (publish) this.applied([op.path], r => r.reflectRemove(op.path));
+        break;
+      case 'rename':
+        this.invalidateTree(source!);
+        this.invalidatePath(remote);
+        this.ancestorTracker?.invalidate(op.oldPath);
+        // Watchers may split a rename into delete(old) + create(new).
+        if (publish) this.applied([op.oldPath, op.newPath], r => r.reflectRename(op.oldPath, op.newPath));
+        break;
+      case 'copy':
+        this.invalidatePath(remote);
+        break;
+    }
   }
 
   /**
@@ -1125,7 +1093,9 @@ export class SftpDataAdapter {
         await client.writeBinary(remote, writtenData, expectedMtime, checkConnected);
       } catch (e) {
         checkConnected?.();
-        if (expectedMtime === undefined || !isPreconditionFailed(e) || !this.conflictResolver) {
+        if (expectedMtime === undefined || !isPreconditionFailed(e)) throw e;
+        if (!this.conflictResolver) {
+          request?.onDecline?.();
           throw e;
         }
         writtenData = await this.conflictResolver.resolve(
@@ -1138,31 +1108,36 @@ export class SftpDataAdapter {
 
     // The remote now holds `writtenData`. Mirror it onto the local shadow
     // disk too, so the next Obsidian start reads the real settings (#342/#429).
-    checkConnected?.();
-    if (mirrorConfig) this.writeThroughConfig(normalizedPath, writtenData);
+    if (request && !request.isCurrent()) return writtenData;
+    if (mirrorConfig && !request) this.writeThroughConfig(normalizedPath, writtenData);
 
     let mtime = 0;
     try {
       const s = await client.stat(remote);
       mtime = s.mtime;
     } catch (e) {
-      checkConnected?.();
+      if (request && !request.isCurrent()) return writtenData;
       logger.warn(`stat-after-write failed for "${remote}": ${errorMessage(e)}`);
     }
-    checkConnected?.();
+    if (request && !request.isCurrent()) return writtenData;
+    if (mirrorConfig && request) this.writeThroughConfig(normalizedPath, writtenData);
     this.cacheRemoteBytes(normalizedPath, remote, writtenData, mtime);
     this.dirCache.invalidate(parent);
-    checkConnected?.();
     if (isText) this.ancestorTracker?.remember(normalizedPath, writtenData.toString('utf8'), mtime);
     this.applied([normalizedPath], r => r.reflectWrite(normalizedPath));
     return writtenData;
   }
 
-  private connectedGuard(signal: AbortSignal): () => void {
+  private connectedRequest(signal: AbortSignal): ConnectedWriteRequest {
     const { transportRevision } = this;
-    return () => {
-      signal.throwIfAborted();
-      if (this.reconnecting || this.transportRevision !== transportRevision) throw reconnectingError();
+    const isCurrent = () => !signal.aborted && !this.reconnecting && this.transportRevision === transportRevision;
+    return {
+      signal,
+      isCurrent,
+      checkConnected: () => {
+        signal.throwIfAborted();
+        if (!isCurrent()) throw reconnectingError();
+      },
     };
   }
 

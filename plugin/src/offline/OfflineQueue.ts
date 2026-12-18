@@ -65,9 +65,8 @@ export const DEFAULT_MAX_BYTES: number = 500 * 1024 * 1024;
  * log file grows past 2× the live pending bytes, a compaction pass
  * rewrites it without the completed-and-tombstoned entries.
  *
- * Concurrency: this class assumes a single owner (the plugin
- * instance). Two writers to the same dir would interleave appends
- * and corrupt accounting.
+ * One queue instance serializes mutations to its log. A shadow vault
+ * must have just one writer instance for this directory.
  */
 export class OfflineQueue {
   private readonly logFile: string;
@@ -79,6 +78,7 @@ export class OfflineQueue {
   private bytesUsed = 0;
   /** Bytes currently on disk in the log file (incl. tombstones, pre-compaction). */
   private logFileBytes = 0;
+  private mutations: Promise<unknown> = Promise.resolve();
 
   private constructor(dir: string, maxBytes: number) {
     this.logFile = path.join(dir, 'log.jsonl');
@@ -103,16 +103,20 @@ export class OfflineQueue {
    * the configured cap (so the user gets a loud failure rather than
    * a silent disk fill).
    */
-  async enqueue(op: QueuedOp): Promise<number> {
-    const entry: QueueEntry = { id: this.nextId++, ts: Date.now(), op };
+  enqueue(op: QueuedOp): Promise<number> {
+    return this.mutate(() => this.appendOp(op));
+  }
+
+  private async appendOp(op: QueuedOp): Promise<number> {
+    const entry: QueueEntry = { id: this.nextId, ts: Date.now(), op };
     const line = serialiseOp(entry);
     const lineBytes = byteLengthUtf8(line);
     if (this.bytesUsed + lineBytes > this.maxBytes) {
-      this.nextId--; // give the id back so subsequent enqueues stay tight
       throw new Error(
         `OfflineQueue: enqueue would exceed cap (${this.bytesUsed + lineBytes} > ${this.maxBytes} bytes)`,
       );
     }
+    this.nextId++;
     await fs.appendFile(this.logFile, line + '\n', 'utf8');
     this.pendingMap.set(entry.id, entry);
     this.bytesUsed += lineBytes;
@@ -120,12 +124,16 @@ export class OfflineQueue {
     return entry.id;
   }
 
-  /**
-   * FIFO list of un-completed entries. The replayer iterates this
-   * to drain the queue against the recovered remote.
-   */
+  /** FIFO snapshot of un-completed entries. */
   pending(): QueueEntry[] {
-    return Array.from(this.pendingMap.values()).sort((a, b) => a.id - b.id);
+    return Array.from(this.pendingMap.values());
+  }
+
+  /** Admit work against the live head after earlier mutations settle. */
+  withHead<T>(dispatch: (entry: QueueEntry | undefined) => T | Promise<T>): Promise<T> {
+    // Remote work is outside the journal's mutation chain so discard and
+    // enqueue can still proceed while the remote response is pending.
+    return this.mutations.then(() => dispatch(this.pendingMap.values().next().value));
   }
 
   /**
@@ -134,7 +142,11 @@ export class OfflineQueue {
    * compaction when the on-disk log has grown past 2× the live
    * pending bytes.
    */
-  async markCompleted(id: number): Promise<void> {
+  markCompleted(id: number): Promise<void> {
+    return this.mutate(() => this.appendCompletion(id));
+  }
+
+  private async appendCompletion(id: number): Promise<void> {
     const entry = this.pendingMap.get(id);
     if (!entry) return;
     const tombstone = serialiseTombstone(id);
@@ -145,23 +157,25 @@ export class OfflineQueue {
     if (this.bytesUsed < 0) this.bytesUsed = 0;
 
     if (this.shouldCompact()) {
-      await this.compact();
+      await this.rewriteLog(this.pending());
     }
   }
 
   /** Drop everything. Atomic: a fresh log replaces the old one. */
-  async clear(): Promise<void> {
-    this.pendingMap.clear();
-    this.bytesUsed = 0;
-    await this.rewriteLog([]);
+  clear(): Promise<void> {
+    return this.mutate(async () => {
+      await this.rewriteLog([]);
+      this.pendingMap.clear();
+      this.bytesUsed = 0;
+    });
   }
 
   /**
    * Manually trigger a compaction pass. Useful in tests; production
    * code calls this implicitly via `markCompleted`.
    */
-  async compact(): Promise<void> {
-    await this.rewriteLog(this.pending());
+  compact(): Promise<void> {
+    return this.mutate(() => this.rewriteLog(this.pending()));
   }
 
   stats(): QueueStats {
@@ -174,6 +188,12 @@ export class OfflineQueue {
   }
 
   // ─── internals ─────────────────────────────────────────────────────────
+
+  private mutate<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.mutations.then(operation);
+    this.mutations = result.catch(() => {});
+    return result;
+  }
 
   private async replayLog(): Promise<void> {
     let raw: string;
@@ -222,6 +242,10 @@ export class OfflineQueue {
         }
       }
     }
+    // Older versions could append concurrent entries out of ID order.
+    const ordered = Array.from(this.pendingMap.values()).sort((a, b) => a.id - b.id);
+    this.pendingMap.clear();
+    for (const entry of ordered) this.pendingMap.set(entry.id, entry);
   }
 
   /**

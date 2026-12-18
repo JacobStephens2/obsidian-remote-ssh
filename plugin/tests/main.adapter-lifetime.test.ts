@@ -1,8 +1,10 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from 'vitest';
+import * as path from 'node:path';
 import * as obsidian from './__mocks__/obsidian';
 import type { ConnectionManager } from '../src/ConnectionManager';
 import RemoteSshPlugin from '../src/main';
+import { OfflineQueue } from '../src/offline/OfflineQueue';
 import { createAdapterManagerHarness as harness, TFile } from './helpers/adapterManager';
 import { deferred } from './helpers/deferred';
 import { makeWatchRpc } from './helpers/watchRpc';
@@ -57,7 +59,6 @@ describe('Shadow window daemon restart', () => {
 
   it('flushes edits acknowledged during daemon restart', async () => {
     const h = harness({}, false);
-    const replay = vi.spyOn(h.mgr, 'replayOfflineQueue');
     const first = makeWatchRpc('old');
     const replacement = makeWatchRpc('new');
     const watch = deferred<{ subscriptionId: string }>();
@@ -84,17 +85,20 @@ describe('Shadow window daemon restart', () => {
       watch.resolve({ subscriptionId: 'new' });
       await restarting;
     }
-    await vi.waitFor(() => expect(h.remote.writeBinary).toHaveBeenCalledOnce());
-    await replay.mock.results[0].value;
+    const queueDir = path.join(h.root, '.custom', 'plugins', 'remote-ssh', 'queue');
+    await vi.waitFor(async () => expect((await OfflineQueue.open(queueDir)).pending()).toEqual([]));
+    expect(h.remote.writeBinary.mock.calls.map(([p, bytes]) => [p, bytes.toString()]))
+      .toEqual([['note.md', 'saved during restart']]);
   });
 
-  it('replays edits accepted while a manual daemon restart is in progress', async () => {
+  it('resumes population before a restart replay settles and settings afterwards', async () => {
     const h = harness({}, false);
-    const replay = vi.spyOn(h.mgr, 'replayOfflineQueue');
     const first = makeWatchRpc('old');
     const replacement = makeWatchRpc('new');
     const deploymentStarted = deferred<void>();
     const completeDeployment = deferred<void>();
+    const confirmed = deferred<void>();
+    h.remote.writeBinary.mockReturnValueOnce(confirmed.promise);
     h.conn.rpcConnection = first.connection;
     const conn = Object.assign(h.conn, {
       daemonDeployer: null,
@@ -107,9 +111,15 @@ describe('Shadow window daemon restart', () => {
     });
     expect(await h.mgr.patch()).toBe(true);
     const plugin = new RemoteSshPlugin(new obsidian.App() as never);
-    const dependencies = plugin as unknown as { conn: typeof conn; adapterMgr: typeof h.mgr };
+    const population = { pause: vi.fn(), resume: vi.fn() };
+    const settings = { pause: vi.fn(), resume: vi.fn() };
+    const dependencies = plugin as unknown as {
+      conn: typeof conn; adapterMgr: typeof h.mgr; population: typeof population; deviceSettings: typeof settings;
+    };
     dependencies.conn = conn;
     dependencies.adapterMgr = h.mgr;
+    dependencies.population = population;
+    dependencies.deviceSettings = settings;
 
     const restarting = plugin.restartDaemon();
     await deploymentStarted.promise;
@@ -121,11 +131,19 @@ describe('Shadow window daemon restart', () => {
       await restarting;
     }
 
-    await vi.waitFor(() => expect(h.remote.writeBinary).toHaveBeenCalledOnce());
+    try {
+      await vi.waitFor(() => expect(h.remote.writeBinary).toHaveBeenCalledOnce());
+      expect(population.pause).toHaveBeenCalledOnce();
+      expect(population.resume).toHaveBeenCalledOnce();
+      expect(settings.pause).toHaveBeenCalledOnce();
+      expect(settings.resume).not.toHaveBeenCalled();
+    } finally {
+      confirmed.resolve();
+      await vi.waitFor(() => expect(settings.resume).toHaveBeenCalledOnce());
+    }
     expect(h.remote.writeBinary.mock.calls[0].slice(0, 2)).toEqual([
       'during-restart.md', Buffer.from('queued edit'),
     ]);
-    await replay.mock.results[0].value;
   });
 
   it('reacquires the patched adapter watch after a manual daemon restart', async () => {

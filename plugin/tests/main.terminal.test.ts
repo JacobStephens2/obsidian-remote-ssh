@@ -51,7 +51,7 @@ function harness() {
     dataAdapter: { list, isReconnecting: () => false } as Partial<SftpDataAdapter> | null,
     pauseForReconnect: vi.fn(),
     handoffReconnect: vi.fn(async (_run: object, _transport: AdapterTransport) => {}),
-    finishReconnect: vi.fn(),
+    finishReconnect: vi.fn(() => true),
   };
   p.adapterMgr = adapterMgr;
   p.statusBar = { remove: vi.fn(), update: vi.fn() };
@@ -187,7 +187,7 @@ describe('plugin terminal adapter lifetimes', () => {
     expect(h.settingsLifetime.resume).toHaveBeenCalledOnce();
   });
 
-  it('lets recovery own offline replay when initial patching overlaps reconnect', async () => {
+  it('announces recovery once when initial patching overlaps reconnect', async () => {
     const h = harness();
     h.settings.reconnectMaxRetries = 3;
     const installed = deferred<boolean>();
@@ -201,10 +201,10 @@ describe('plugin terminal adapter lifetimes', () => {
     await h.p.startReconnect();
     installed.resolve(true);
     await connecting;
-    expect(h.replayOfflineQueue).not.toHaveBeenCalled();
+    expect(recordedNotices()).toEqual([]);
 
     h.startReconnect.mock.calls[0][0].onState({ kind: 'recovered' });
-    expect(h.replayOfflineQueue).toHaveBeenCalledExactlyOnceWith('after-reconnect');
+    expect(recordedNotices()).toEqual(['Remote SSH: reconnected']);
   });
 
   it('ignores replay completion after another reconnect has started', async () => {
@@ -315,7 +315,7 @@ it('stages the remote directory used by the destination shadow window', async ()
   }
 });
 
-it('starts one offline replay when reconnect recovers before initial patch returns', async () => {
+it('keeps the recovery notice when reconnect recovers before initial patch returns', async () => {
   const h = harness();
   h.settings.reconnectMaxRetries = 3;
   h.adapterMgr.dataAdapter = null;
@@ -339,5 +339,5 @@ it('starts one offline replay when reconnect recovers before initial patch retur
   patched.resolve(true);
   await connecting;
 
-  expect(h.replayOfflineQueue).toHaveBeenCalledOnce();
+  expect(recordedNotices()).toEqual(['Remote SSH: reconnected']);
 });

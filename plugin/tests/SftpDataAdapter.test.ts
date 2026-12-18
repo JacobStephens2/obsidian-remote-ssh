@@ -1302,7 +1302,7 @@ describe('SftpDataAdapter (offline queue while reconnecting)', () => {
       expectedMtime: queuedMtime,
     });
     expect(result).toEqual({ result: 'ok' });
-    expect(fake.spies.writeBinary).toHaveBeenCalledWith('/v/a.md', expect.any(Buffer), expected, undefined);
+    expect(fake.spies.writeBinary).toHaveBeenCalledWith('/v/a.md', expect.any(Buffer), expected, expect.any(Function));
   });
 
   it.each([
@@ -1340,7 +1340,7 @@ describe('SftpDataAdapter (offline queue while reconnecting)', () => {
 
     expect(onText).toHaveBeenCalledExactlyOnceWith('note.md', {
       ancestor: 'original', mine: 'offline edit', theirs: 'remote edit',
-    }, undefined);
+    }, expect.any(AbortSignal));
     expect(fake.files['/v/note.md'].data.toString()).toBe('remote edit');
     expect(fake.spies.writeBinary).toHaveBeenCalledTimes(1);
     expect(reflectWrite).not.toHaveBeenCalled();
@@ -1389,7 +1389,7 @@ describe('SftpDataAdapter (offline queue while reconnecting)', () => {
     const adapter = makeAdapterWithQueue({ client: fake.client });
 
     expect((await adapter.replayQueuedOp({ kind: 'mkdir', path: 'newdir' })).result).toBe('ok');
-    expect(fake.spies.mkdirp).toHaveBeenCalledWith('/v/newdir');
+    expect(fake.spies.mkdirp).toHaveBeenCalledWith('/v/newdir', expect.any(Function));
 
     expect((await adapter.replayQueuedOp({ kind: 'remove', path: 'old.md' })).result).toBe('ok');
     expect(fake.spies.remove).toHaveBeenCalledWith('/v/old.md');
@@ -1398,7 +1398,55 @@ describe('SftpDataAdapter (offline queue while reconnecting)', () => {
     expect(fake.spies.rename).toHaveBeenCalledWith('/v/a', '/v/b');
 
     expect((await adapter.replayQueuedOp({ kind: 'copy', srcPath: 'c', dstPath: 'd' })).result).toBe('ok');
-    expect(fake.spies.copy).toHaveBeenCalledWith('/v/c', '/v/d');
+    expect(fake.spies.copy).toHaveBeenCalledWith('/v/c', '/v/d', expect.any(Function));
+  });
+
+  it.each(['rename', 'copy'] as const)('leaves a prepared %s pending on transport retirement', async kind => {
+    const original = makeFakeClient({ files: { '/v/old.md': { data: Buffer.from('kept'), mtime: 1 } } });
+    const replacement = makeFakeClient();
+    const adapter = makeAdapterWithQueue({ client: original.client });
+    const prepared = deferred<void>();
+    original.spies.mkdirp.mockReturnValueOnce(prepared.promise);
+    const controller = new AbortController();
+    const replay = adapter.replayQueuedOp(kind === 'rename'
+      ? { kind, oldPath: 'old.md', newPath: 'new/note.md' }
+      : { kind, srcPath: 'old.md', dstPath: 'new/note.md' }, controller.signal);
+    expect(original.spies.mkdirp).toHaveBeenCalledOnce();
+    controller.abort();
+    adapter.swapClient(replacement.client, '/replacement');
+    prepared.resolve();
+
+    expect(await replay).toMatchObject({ result: 'error' });
+    expect(original.spies[kind]).not.toHaveBeenCalled();
+    expect(replacement.spies[kind]).not.toHaveBeenCalled();
+    expect(queue.pending()).toEqual([]);
+  });
+
+  it('keeps a confirmed keep-theirs decision when its follow-up stat outlives the transport', async () => {
+    const fake = makeFakeClient({ files: { '/v/note.md': { data: Buffer.from('original'), mtime: 100 } } });
+    const tracker = new AncestorTracker();
+    const resolver = new ConflictResolver(fake.client, readCache, tracker,
+      async () => ({ decision: 'keep-theirs' }), null);
+    const adapter = new SftpDataAdapter(fake.client, '/v', readCache, dirCache, 'v', null, null, resolver, tracker);
+    await adapter.read('note.md');
+    fake.files['/v/note.md'] = { data: Buffer.from('remote edit'), mtime: 200 };
+    fake.spies.writeBinary.mockRejectedValueOnce(
+      Object.assign(new Error('precondition failed'), { code: ErrorCode.PreconditionFailed }),
+    );
+    const statStarted = deferred<void>();
+    const stat = deferred<RemoteStat>();
+    fake.spies.stat.mockImplementationOnce(() => { statStarted.resolve(); return stat.promise; });
+    const controller = new AbortController();
+    const replay = adapter.replayQueuedOp({
+      kind: 'write', path: 'note.md', contentBase64: 'bWluZQ==', expectedMtime: 100,
+    }, controller.signal);
+    await statStarted.promise;
+    controller.abort();
+    stat.resolve({ isFile: true, isDirectory: false, size: 11, mtime: 200 });
+
+    expect(await replay).toEqual({ result: 'conflict' });
+    expect(fake.files['/v/note.md'].data.toString()).toBe('remote edit');
+    expect(tracker.get('note.md')?.content).toBe('original');
   });
 
   it('replayQueuedOp returns error when the underlying client throws non-precondition', async () => {

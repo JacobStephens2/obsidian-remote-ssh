@@ -57,15 +57,15 @@ export class SftpRemoteFsClient implements RemoteFsClient {
     return this.client.remove(path);
   }
 
-  rmdir(path: string, recursive?: boolean): Promise<void> {
-    return this.client.rmdir(path, recursive);
+  rmdir(path: string, recursive?: boolean, checkConnected?: () => void): Promise<void> {
+    return this.client.rmdir(path, recursive, checkConnected);
   }
 
   rename(oldPath: string, newPath: string): Promise<void> {
     return this.client.rename(oldPath, newPath);
   }
 
-  copy(srcPath: string, destPath: string): Promise<void> {
-    return this.client.copy(srcPath, destPath);
+  copy(srcPath: string, destPath: string, checkConnected?: () => void): Promise<void> {
+    return this.client.copy(srcPath, destPath, checkConnected);
   }
 }

@@ -507,7 +507,8 @@ describe('Phase C E2E — sync reflect matrix', () => {
       // "Reconnect" — drain via QueueReplayer against the live writer
       // adapter. SftpDataAdapter.replayQueuedOp is the same hook the
       // production reconnect path uses.
-      const replayer = new QueueReplayer(queue, writerAdapter);
+      const replayer = new QueueReplayer(queue);
+      replayer.bind(writerAdapter);
       const report = await replayer.run();
       expect(report.errors).toEqual([]);
       expect(report.drained).toBe(ops.length);

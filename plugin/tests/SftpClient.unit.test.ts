@@ -628,6 +628,22 @@ describe('SftpClient.mkdirp()', () => {
 // ─── copy ────────────────────────────────────────────────────────────────────
 
 describe('SftpClient.copy()', () => {
+  it('stops after downloading the source if the transport was retired', async () => {
+    const sut = makeSut();
+    const sftp = makeSftp();
+    const controller = new AbortController();
+    sftp.readFile.mockImplementation((_path: string, cb: (error: null, data: Buffer) => void) => {
+      controller.abort();
+      cb(null, Buffer.from('source'));
+    });
+    wire(sut, sftp);
+
+    await expect(sut.copy('src.md', 'dst.md', () => controller.signal.throwIfAborted()))
+      .rejects.toMatchObject({ name: 'AbortError' });
+    expect(sftp.writeFile).not.toHaveBeenCalled();
+    expect(sftp.rename).not.toHaveBeenCalled();
+  });
+
   it('reads source then writes to destination', async () => {
     const sut    = makeSut();
     const sftp   = makeSftp();
@@ -710,6 +726,25 @@ describe('SftpClient.listRecursive()', () => {
 // ─── rmdir ───────────────────────────────────────────────────────────────────
 
 describe('SftpClient.rmdir()', () => {
+  it('stops a recursive removal after the current file when the transport retires', async () => {
+    const sut = makeSut();
+    const sftp = makeSftp();
+    const controller = new AbortController();
+    sftp.readdir.mockImplementation((_path: string, cb: (error: null, entries: { filename: string; attrs: Stats }[]) => void) => cb(null, [
+      { filename: 'first.md', attrs: fakeStats() }, { filename: 'second.md', attrs: fakeStats() },
+    ]));
+    sftp.unlink.mockImplementation((_path: string, cb: (error: null) => void) => {
+      controller.abort();
+      cb(null);
+    });
+    wire(sut, sftp);
+
+    await expect(sut.rmdir('/vault', true, () => controller.signal.throwIfAborted()))
+      .rejects.toMatchObject({ name: 'AbortError' });
+    expect(sftp.unlink).toHaveBeenCalledExactlyOnceWith('/vault/first.md', expect.any(Function));
+    expect(sftp.rmdir).not.toHaveBeenCalled();
+  });
+
   it('non-recursive: calls sftp.rmdir directly', async () => {
     const sut  = makeSut();
     const sftp = makeSftp();

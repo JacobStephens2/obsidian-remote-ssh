@@ -73,6 +73,11 @@ An attacker positioned between you and the remote host, attempting to intercept 
 **`next`** *(branch)*
 The integration / beta channel. Day-to-day work merges here; every merge publishes a `vX.Y.Z-beta.N` GitHub prerelease. See `CONTRIBUTING.md` → Branching model.
 
+## O
+
+**Offline write queue**
+The shadow vault's persistent FIFO of edits accepted while the Obsidian adapter is reconnecting and replayed when the transport recovers.
+
 ## P
 
 **Per-device Obsidian settings**

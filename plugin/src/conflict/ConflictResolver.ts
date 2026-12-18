@@ -25,8 +25,10 @@ export type TextConflictCallback = (
 
 export interface ConnectedWriteRequest {
   signal: AbortSignal;
+  isCurrent: () => boolean;
   checkConnected: () => void;
-  validateMerge: (content: string) => void;
+  validateMerge?: (content: string) => void;
+  onDecline?: () => void;
 }
 
 interface ConflictTransport {
@@ -121,12 +123,13 @@ export class ConflictResolver {
             await transport.client.writeBinary(remote, mine, undefined, request?.checkConnected);
             return mine;
           case 'merged': {
-            request?.validateMerge(decision.content);
+            request?.validateMerge?.(decision.content);
             const merged = Buffer.from(decision.content, 'utf8');
             await transport.client.writeBinary(remote, merged, undefined, request?.checkConnected);
             return merged;
           }
           case 'keep-theirs': {
+            request?.onDecline?.();
             let mtime = 0;
             try {
               const s = await transport.client.stat(remote);
@@ -140,6 +143,7 @@ export class ConflictResolver {
             throw originalError;
           }
           case 'cancel':
+            request?.onDecline?.();
             throw originalError;
         }
       }
@@ -159,11 +163,17 @@ export class ConflictResolver {
     originalError: unknown,
     { client, request }: ConflictTransport,
   ): Promise<Buffer> {
-    if (!this.onWriteConflict) throw originalError;
+    if (!this.onWriteConflict) {
+      request?.onDecline?.();
+      throw originalError;
+    }
     const prompt = this.onWriteConflict(normalizedPath, request?.signal).catch(() => false);
     const overwrite = await waitForDecision(prompt, request?.signal);
     request?.checkConnected();
-    if (!overwrite) throw originalError;
+    if (!overwrite) {
+      request?.onDecline?.();
+      throw originalError;
+    }
     await client.writeBinary(remote, mine, undefined, request?.checkConnected);
     return mine;
   }

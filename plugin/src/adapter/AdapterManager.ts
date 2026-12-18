@@ -96,6 +96,7 @@ export class AdapterManager {
   private dirCache: DirCache | null = null;
   private ancestorTracker: AncestorTracker | null = null;
   private offlineQueue: OfflineQueue | null = null;
+  private queueReplayer: QueueReplayer | null = null;
   private resourceBridge: ResourceBridge | null = null;
   private materializedCache: MaterializedCache | null = null;
   private localWriteWatcher: LocalWriteWatcher | null = null;
@@ -123,6 +124,7 @@ export class AdapterManager {
 
   pauseForReconnect(run: object): void {
     this.reconnect = { run, transport: null };
+    this.queueReplayer?.retire();
     this.fsChangeListener?.unbind();
     this._dataAdapter?.setReconnecting(true);
   }
@@ -150,9 +152,11 @@ export class AdapterManager {
   }
 
   finishReconnect(run: object): boolean {
-    if (!this.isReconnectCurrent(run)) return false;
+    const reconnect = this.reconnect;
+    if (reconnect?.run !== run) return false;
     this.reconnect = null;
     this._dataAdapter?.setReconnecting(false);
+    if (reconnect.transport && this._dataAdapter) this.queueReplayer?.bind(this._dataAdapter);
     return true;
   }
 
@@ -266,12 +270,13 @@ export class AdapterManager {
     // Persistent offline-write queue. Survives Electron restarts and
     // adapter restores so an in-flight disconnect doesn't drop user
     // edits. Lazily-opened the first time the adapter is patched;
-    // reused on subsequent patches so the queue isn't re-replayed.
+    // reused with its replay owner on subsequent patches.
     if (!this.offlineQueue) {
       try {
         const openedQueue = await this.openOfflineQueue();
         if (!lifetime.active) return false;
         this.offlineQueue = openedQueue;
+        this.queueReplayer = new QueueReplayer(openedQueue);
         const stats = this.offlineQueue.stats();
         if (stats.entries > 0) {
           logger.info(
@@ -288,6 +293,7 @@ export class AdapterManager {
         if (!lifetime.active) return false;
         logger.warn(`OfflineQueue: open failed (${errorMessage(e)}); offline writes will throw`);
         this.offlineQueue = null;
+        this.queueReplayer = null;
       }
     }
     if (!lifetime.active) return false;
@@ -371,6 +377,7 @@ export class AdapterManager {
     }
 
     if (!reconnect || reconnect.transport) lifetime.watchReady = this.bindWatch(transport);
+    if (!reconnect) this.queueReplayer?.bind(this._dataAdapter);
 
     return true;
   }
@@ -461,6 +468,7 @@ export class AdapterManager {
    * tear down the ResourceBridge. Idempotent.
    */
   restore(): void {
+    this.queueReplayer?.retire();
     if (this.lifetime) this.lifetime.active = false;
     this.lifetime = null;
     this.reconnect = null;
@@ -512,32 +520,30 @@ export class AdapterManager {
    * drain the rest stay queued for the next reconnect.
    */
   async replayOfflineQueue(label: 'after-connect' | 'after-reconnect'): Promise<void> {
-    if (!this.offlineQueue || !this._dataAdapter) return;
-    const pendingBefore = this.offlineQueue.pending().length;
-    if (pendingBefore === 0) return;
-    logger.info(`replayOfflineQueue(${label}): ${pendingBefore} pending entries`);
+    const queue = this.offlineQueue;
+    if (!queue) return;
     try {
-      const replayer = new QueueReplayer(this.offlineQueue, this._dataAdapter);
-      const report = await replayer.run();
-      const stillPending = this.offlineQueue.pending().length;
-      const summary =
-        `replayOfflineQueue(${label}) done: drained=${report.drained}, ` +
-        `conflicts=${report.conflicts}, errors=${report.errors.length}, ` +
-        `remaining=${stillPending}`;
-      logger.info(summary);
-      if (report.drained > 0) {
-        new Notice(
-          `Remote SSH: replayed ${report.drained} offline edit` +
-          `${report.drained === 1 ? '' : 's'}` +
-          (stillPending > 0 ? ` (${stillPending} pending)` : ''),
+      await this.queueReplayer?.run(report => {
+        if (!report.drained && !report.conflicts && !report.errors.length) return;
+        const stillPending = queue.stats().entries;
+        logger.info(
+          `replayOfflineQueue(${label}) done: drained=${report.drained}, ` +
+          `conflicts=${report.conflicts}, errors=${report.errors.length}, remaining=${stillPending}`,
         );
-      }
-      if (report.errors.length > 0) {
-        new Notice(
-          `Remote SSH: ${report.errors.length} offline edit` +
-          `${report.errors.length === 1 ? '' : 's'} failed to replay; will retry on next connect`,
-        );
-      }
+        if (report.drained > 0) {
+          new Notice(
+            `Remote SSH: replayed ${report.drained} offline edit` +
+            `${report.drained === 1 ? '' : 's'}` +
+            (stillPending > 0 ? ` (${stillPending} pending)` : ''),
+          );
+        }
+        if (report.errors.length > 0) {
+          new Notice(
+            `Remote SSH: ${report.errors.length} offline edit` +
+            `${report.errors.length === 1 ? '' : 's'} failed to replay; will retry on next connect`,
+          );
+        }
+      });
     } catch (e) {
       logger.warn(`replayOfflineQueue(${label}) crashed: ${errorMessage(e)}`);
     }
