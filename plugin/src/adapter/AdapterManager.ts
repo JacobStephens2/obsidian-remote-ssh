@@ -457,6 +457,7 @@ export class AdapterManager {
             },
             entry: rel => asEntry(this.app.vault.getAbstractFileByPath(rel)),
           },
+          retryEviction: rel => { if (lifetime.active) cache.retryEviction(rel); },
           materialize: rel => lifetime.active && da.materializeSync(rel),
           materializeAsync: (rel) => {
             const f = this.app.vault.getAbstractFileByPath(rel);

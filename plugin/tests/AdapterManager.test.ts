@@ -793,6 +793,7 @@ it('keeps a confirmed append completed if the local materialized-note stat fails
   expect(content.toString()).toBe('warm!');
   expect(h.remote.writeBinary).toHaveBeenCalledOnce();
   expect((await OfflineQueue.open(queueDir)).pending()).toEqual([]);
+  expect(await h.surface.promises.readFile(target, 'utf8')).toBe('warm!');
 });
 
 it('acknowledges a cancel chosen while current when recovery starts before the modal promise unwinds', async () => {
@@ -846,6 +847,40 @@ it('persists an acknowledgement retried after a partial journal append', async (
   await h.mgr.replayOfflineQueue('after-connect');
   expect(h.remote.writeBinary).toHaveBeenCalledOnce();
   expect((await OfflineQueue.open(queueDir)).pending()).toEqual([]);
+});
+
+it('refreshes the on-demand local copy after a transient eviction stat error', async () => {
+  const h = harness();
+  const target = path.join(h.root, 'note.md');
+  let failNextLocalStat = false;
+  const physicalStat = h.surface.statSync;
+  h.surface.statSync = ((...args: Parameters<typeof fs.statSync>) => {
+    if (failNextLocalStat && args[0] === target) {
+      failNextLocalStat = false;
+      throw Object.assign(new Error('local note stat failed'), { code: 'EIO' });
+    }
+    return physicalStat(...args);
+  }) as typeof fs.statSync;
+
+  const queueDir = path.join(h.root, '.custom', 'plugins', 'remote-ssh', 'queue');
+  const queue = await OfflineQueue.open(queueDir);
+  await queue.enqueue({ kind: 'append', path: 'note.md', contentBase64: 'IQ==' });
+  let content = Buffer.from('warm');
+  h.remote.readBinary.mockImplementation(async () => content);
+  h.remote.stat.mockImplementation(async () => ({ ...fileStat, size: content.length }));
+  h.remote.writeBinary.mockImplementation(async (_p, data) => {
+    content = data;
+    failNextLocalStat = true;
+  });
+
+  expect(await h.mgr.patch()).toBe(true);
+  expect(await h.surface.promises.readFile(target, 'utf8')).toBe('warm');
+  await h.mgr.replayOfflineQueue('after-connect');
+
+  expect(failNextLocalStat).toBe(false);
+  expect(content.toString()).toBe('warm!');
+  expect((await OfflineQueue.open(queueDir)).pending()).toEqual([]);
+  expect(await h.surface.promises.readFile(target, 'utf8')).toBe('warm!');
 });
 
 it('closes a replay conflict prompt on retirement and leaves the edit pending', async () => {

@@ -831,6 +831,25 @@ describe('SftpClient.rmdir()', () => {
   });
 });
 
+it('preserves real SFTP entries that resemble replay stage names', async () => {
+  const client = makeSut();
+  const sftp = makeSftp();
+  sftp.readdir.mockImplementation((_path, reply) => reply(null, [
+    { filename: '.rsh-write-report.tmp', attrs: fakeStats() },
+    { filename: '.rsh-write-123e4567-e89b-42d3-a456-426614174000.tmp', attrs: fakeStats({ dir: true }) },
+    { filename: '.rsh-write-123e4567-e89b-42d3-a456-426614174001.tmp', attrs: fakeStats() },
+  ]));
+  wire(client, sftp);
+
+  const adapter = new SftpDataAdapter(
+    new SftpRemoteFsClient(client), '/vault', new ReadCache({ maxBytes: 1024 }), new DirCache(), 'test',
+  );
+  expect(await adapter.list('')).toEqual({
+    files: ['.rsh-write-report.tmp'],
+    folders: ['.rsh-write-123e4567-e89b-42d3-a456-426614174000.tmp'],
+  });
+});
+
 // ─── exec ────────────────────────────────────────────────────────────────────
 
 describe('SftpClient.exec()', () => {

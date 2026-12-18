@@ -4,13 +4,15 @@ import type { ClientChannel, ConnectConfig, KeyboardInteractiveCallback, Prompt,
 import type { Duplex } from 'stream';
 import type { RemoteEntry, RemoteStat, SshProfile } from '../types';
 import { TMP_SUFFIX } from '../constants';
-import { looksLikeAtomicWriteTmp } from '../path/WatchEventFilter';
 import { AuthResolver } from './AuthResolver';
 import { HostKeyStore, type HostKeyMismatchHandler } from './HostKeyStore';
 import { createJumpTunnel } from './JumpHostTunnel';
 import { createProxyCommandTunnel } from './ProxyCommandTunnel';
 import { logger } from '../util/logger';
 import { asError, errorMessage } from '../util/errorMessage';
+
+// Guarded SFTP uploads use the daemon's hidden atomic-write name with a UUID.
+const GUARDED_WRITE_STAGE = /^\.rsh-write-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/;
 
 export type CloseListener = (info: { unexpected: boolean }) => void;
 
@@ -474,7 +476,7 @@ export class SftpClient {
 
   async list(remotePath: string): Promise<RemoteEntry[]> {
     const entries = await this.listDirectory(remotePath);
-    return entries.filter(entry => !looksLikeAtomicWriteTmp(entry.name));
+    return entries.filter(entry => !entry.isFile || !GUARDED_WRITE_STAGE.test(entry.name));
   }
 
   private listDirectory(remotePath: string): Promise<RemoteEntry[]> {

@@ -611,7 +611,7 @@ export class SftpDataAdapter {
     try {
       const queued = this.reconnecting;
       // Offline appends use the cached prefix and enqueue a full write.
-      const merged = (await this.appendContent(normalizedPath, Buffer.from(data), true)).toString('utf8');
+      const merged = await this.appendText(normalizedPath, data);
       if (queued) await this.queueOrThrowText(normalizedPath, merged);
       else await this.write(normalizedPath, merged, options);
     } finally {
@@ -623,7 +623,7 @@ export class SftpDataAdapter {
     const __t1 = perfTracer.begin('S.adp');
     try {
       const queued = this.reconnecting;
-      const merged = await this.appendContent(normalizedPath, Buffer.from(data), false);
+      const merged = await this.appendBytes(normalizedPath, Buffer.from(data));
       if (queued) await this.queueOrThrowBinary(normalizedPath, merged);
       else await this.writeBuffer(normalizedPath, merged, false);
     } finally {
@@ -744,12 +744,14 @@ export class SftpDataAdapter {
           await this.writeBuffer(op.path, data, op.kind === 'write', { expectedMtime: op.expectedMtime, request });
           break;
         }
-        case 'append':
+        case 'append': {
+          const merged = await this.appendText(op.path, Buffer.from(op.contentBase64, 'base64').toString('utf8'), request);
+          await this.writeBuffer(op.path, Buffer.from(merged), true, { request });
+          break;
+        }
         case 'appendBinary': {
-          const isText = op.kind === 'append';
-          const tail = Buffer.from(op.contentBase64, 'base64');
-          const merged = await this.appendContent(op.path, isText ? Buffer.from(tail.toString('utf8')) : tail, isText, request);
-          await this.writeBuffer(op.path, merged, isText, { request });
+          const merged = await this.appendBytes(op.path, Buffer.from(op.contentBase64, 'base64'), request);
+          await this.writeBuffer(op.path, merged, false, { request });
           break;
         }
         default:
@@ -761,16 +763,22 @@ export class SftpDataAdapter {
     }
   }
 
-  private async appendContent(
-    path: string, tail: Buffer, isText: boolean, request?: ConnectedWriteRequest,
-  ): Promise<Buffer> {
-    const read = async () => isText
-      ? Buffer.from(await this.readText(path, request?.checkConnected))
-      : this.readBuffer(path, request?.checkConnected);
+  private async appendText(path: string, tail: string, request?: ConnectedWriteRequest): Promise<string> {
+    const read = () => this.readText(path, request?.checkConnected);
+    const existing = await this.readAppendPrefix(read, request);
+    return (existing ?? '') + tail;
+  }
+
+  private async appendBytes(path: string, tail: Buffer, request?: ConnectedWriteRequest): Promise<Buffer> {
+    const read = () => this.readBuffer(path, request?.checkConnected);
+    const existing = await this.readAppendPrefix(read, request);
+    return existing ? Buffer.concat([existing, tail]) : tail;
+  }
+
+  private readAppendPrefix<T>(read: () => Promise<T>, request?: ConnectedWriteRequest): Promise<T | null> {
     // Replay needs a confirmed prefix or confirmed absence before writing.
     // Ordinary appends retain their existing handling of unreadable files.
-    const existing = await (request ? readRemoteFileIfPresent(read) : read().catch(() => null));
-    return existing ? Buffer.concat([existing, tail]) : tail;
+    return request ? readRemoteFileIfPresent(read) : read().catch(() => null);
   }
 
   // ─── offline queue helpers (E2-β) ──────────────────────────────────────

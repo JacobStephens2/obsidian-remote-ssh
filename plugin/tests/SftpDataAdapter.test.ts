@@ -1057,7 +1057,7 @@ describe('SftpDataAdapter (read-side)', () => {
         ancestor: 'edited first merge',
         mine: 'my second edit',
         theirs: 'their second edit',
-      }, undefined);
+      }, undefined, undefined);
       expect(fake.files[remote].data.toString()).toBe('edited second merge');
     });
 
@@ -1123,7 +1123,7 @@ describe('SftpDataAdapter (read-side)', () => {
       await adapter.readBinary('note.md');
       await adapter.write('note.md', 'force');
       expect(onText).not.toHaveBeenCalled();
-      expect(onLegacy).toHaveBeenCalledWith('note.md', undefined);
+      expect(onLegacy).toHaveBeenCalledWith('note.md', undefined, undefined);
       expect(writeCalls[1].expected).toBeUndefined();
     });
 
@@ -1143,7 +1143,7 @@ describe('SftpDataAdapter (read-side)', () => {
       await adapter.read('note.md');
       await adapter.writeBinary('note.md', new Uint8Array([1, 2, 3]).buffer);
       expect(onText).not.toHaveBeenCalled();
-      expect(onLegacy).toHaveBeenCalledWith('note.md', undefined);
+      expect(onLegacy).toHaveBeenCalledWith('note.md', undefined, undefined);
       expect(writeCalls).toHaveLength(2);
     });
   });
