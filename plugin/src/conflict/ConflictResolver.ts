@@ -112,15 +112,32 @@ export class ConflictResolver {
         // The choice completes the edit. Check the version before caching.
         if (request && !request.isCurrent()) return declined;
         let mtime = 0;
+        let bytes = theirs;
         try {
           const current = await client.stat(remote);
-          // Never stamp the displayed bytes with a newer edit's mtime.
-          // A version mismatch forces the next read to fetch fresh bytes.
-          if (current.mtime !== 0) mtime = snapshot.mtime ?? 0;
+          if (current.mtime !== 0 && snapshot.mtime) {
+            // Never stamp the displayed bytes with a newer edit's mtime.
+            // A version mismatch forces the next read to fetch fresh bytes.
+            mtime = snapshot.mtime;
+          } else if (current.mtime !== 0) {
+            // The snapshot lost its generation (a swallowed stat, or mtime 0).
+            // Caching 0 makes the next save unconditional: the daemon skips
+            // the precondition when expectedMtime is zero.
+            let fresh: { data: Buffer; mtime: number } | null = null;
+            try {
+              fresh = await this.readPaired(client, remote);
+            } catch {
+              return declined;
+            }
+            if (request && !request.isCurrent()) return declined;
+            if (!fresh) return declined;
+            bytes = fresh.data;
+            mtime = fresh.mtime;
+          }
         } catch { /* best effort */ }
         if (request && !request.isCurrent()) return declined;
-        this.readCache.put(remote, theirs, mtime);
-        this.ancestorTracker?.remember(normalizedPath, theirs.toString('utf8'), mtime);
+        this.readCache.put(remote, bytes, mtime);
+        this.ancestorTracker?.remember(normalizedPath, bytes.toString('utf8'), mtime);
         return declined;
       }
       if (choice.decision === 'cancel') return declined;
@@ -140,6 +157,21 @@ export class ConflictResolver {
     request?.checkConnected();
     await client.writeBinary(remote, data, expectedMtime, request?.checkConnected);
     return { status: 'written', data };
+  }
+
+  /** Bytes and a non-zero mtime from one generation. Null when they cannot be paired. */
+  private async readPaired(
+    client: RemoteFsClient, remote: string,
+  ): Promise<{ data: Buffer; mtime: number } | null> {
+    if (client.readBinaryWithMtime) {
+      const fresh = await client.readBinaryWithMtime(remote);
+      return fresh.mtime ? { data: fresh.data, mtime: fresh.mtime } : null;
+    }
+    const before = await client.stat(remote).then(s => s.mtime, () => 0);
+    const data = await client.readBinary(remote);
+    const after = await client.stat(remote).then(s => s.mtime, () => 0);
+    if (!before || before !== after) return null;
+    return { data, mtime: after };
   }
 
   private async reread(
