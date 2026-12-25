@@ -109,11 +109,14 @@ export class ConflictResolver {
       });
       const choice = await ask<TextConflictDecision>(modal, { decision: 'cancel' }, request);
       if (choice.decision === 'keep-theirs') {
-        // The choice completes the edit. Stat only enriches the snapshot.
+        // The choice completes the edit. Check the version before caching.
         if (request && !request.isCurrent()) return declined;
         let mtime = 0;
         try {
-          mtime = (await client.stat(remote)).mtime;
+          const current = await client.stat(remote);
+          // Never stamp the displayed bytes with a newer edit's mtime.
+          // A version mismatch forces the next read to fetch fresh bytes.
+          if (current.mtime !== 0) mtime = snapshot.mtime ?? 0;
         } catch { /* best effort */ }
         if (request && !request.isCurrent()) return declined;
         this.readCache.put(remote, theirs, mtime);
@@ -124,9 +127,9 @@ export class ConflictResolver {
       if (choice.decision === 'merged') {
         request?.checkConnected();
         request?.validateMerge?.(choice.content);
-        // A hand merge incorporates the version shown in the pane. A
-        // subsequent remote change must surface as a failed retry.
-        if (snapshot.mtime === undefined) throw originalError;
+        // Bind a hand merge to the pane's version. The daemon treats
+        // zero as an unconditional overwrite.
+        if (!snapshot.mtime) throw originalError;
         expectedMtime = snapshot.mtime;
         data = Buffer.from(choice.content, 'utf8');
       }

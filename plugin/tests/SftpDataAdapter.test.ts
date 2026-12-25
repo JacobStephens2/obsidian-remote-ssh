@@ -1105,6 +1105,25 @@ describe('SftpDataAdapter (read-side)', () => {
       expect(tracker.get('note.md')).toEqual({ content: 'edited merge', mtime: 0 });
     });
 
+    it('revalidates Keep theirs after another same-size edit while the panes were open', async () => {
+      const { adapter, fake, onText, tracker } = await primeAndConflict({
+        ancestorContent: 'v0',
+        mineContent: 'mine',
+        theirsContent: 'first',
+        decision: { decision: 'keep-theirs' },
+      });
+      onText.mockImplementationOnce(() => ({
+        async prompt() {
+          fake.files['/v/note.md'] = { data: Buffer.from('later'), mtime: 300 };
+          return { decision: 'keep-theirs' };
+        },
+        close() {},
+      }));
+      await expect(adapter.write('note.md', 'mine')).rejects.toMatchObject({ code: -32020 });
+      expect(await adapter.read('note.md')).toBe('later');
+      expect(tracker.get('note.md')).toEqual({ content: 'later', mtime: 300 });
+    });
+
     it('keep-theirs rethrows + leaves the remote alone, refreshes cache to theirs', async () => {
       const { adapter, writeCalls, fake } = await primeAndConflict({
         ancestorContent: 'v0',

@@ -270,6 +270,17 @@ describe('ConflictResolver.resolve — 3-way text path', () => {
     expect(remote).toBe('their second edit');
   });
 
+  it('does not submit a hand merge with the daemon’s unchecked mtime zero', async () => {
+    const writeBinary = vi.fn(async () => {});
+    const { resolver } = makeText3Way(
+      async () => ({ decision: 'merged', content: 'manual edit' }),
+      { writeBinary, stat: async () => ({ mtime: 0 } as RemoteStat) },
+    );
+    await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, true, ORIGINAL_ERROR))
+      .rejects.toBe(ORIGINAL_ERROR);
+    expect(writeBinary).not.toHaveBeenCalled();
+  });
+
   it('merged: writes merged content and returns the merged buffer', async () => {
     const writeSpy = vi.fn(async () => {});
     const { resolver } = makeText3Way(
