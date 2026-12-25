@@ -32,20 +32,6 @@ import { logger } from '../util/logger';
 import { errorMessage } from '../util/errorMessage';
 import * as path from 'path';
 
-function promptConflict<T>(
-  modal: { prompt(onChoice?: (choice: T) => void): Promise<T>; close(): void },
-  signal?: AbortSignal,
-  onChoice?: (choice: T) => void,
-): Promise<T> {
-  signal?.throwIfAborted();
-  const decision = modal.prompt(onChoice);
-  if (!signal) return decision;
-  const dismiss = () => modal.close();
-  signal.addEventListener('abort', dismiss, { once: true });
-  if (signal.aborted) dismiss();
-  return decision.finally(() => signal.removeEventListener('abort', dismiss));
-}
-
 interface AdapterPatch {
   active: boolean;
   installation?: Promise<boolean>;
@@ -312,14 +298,8 @@ export class AdapterManager {
       fsClient,
       this.readCache,
       this.ancestorTracker,
-      (vaultPath, panes, signal, onDecline) => promptConflict(
-        new ThreeWayMergeModal(this.app, { path: vaultPath, ...panes }), signal,
-        choice => { if (choice.decision === 'cancel' || choice.decision === 'keep-theirs') onDecline?.(); },
-      ),
-      (vaultPath, signal, onDecline) => promptConflict(
-        new WriteConflictModal(this.app, vaultPath), signal,
-        overwrite => { if (!overwrite) onDecline?.(); },
-      ),
+      (vaultPath, panes) => new ThreeWayMergeModal(this.app, { path: vaultPath, ...panes }),
+      vaultPath => new WriteConflictModal(this.app, vaultPath),
     );
     this._dataAdapter = new SftpDataAdapter(
       fsClient,

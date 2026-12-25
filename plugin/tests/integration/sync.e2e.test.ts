@@ -403,10 +403,15 @@ describe('Phase C E2E — sync reflect matrix', () => {
     const bobDirCache = new DirCache();
     const bobAncestor = new AncestorTracker();
     const recorded: Array<{ vaultPath: string; panes: ThreeWayPanes }> = [];
-    const onTextConflict = async (vaultPath: string, panes: ThreeWayPanes) => {
-      recorded.push({ vaultPath, panes });
-      return { decision: 'keep-mine' as const };
-    };
+    const onTextConflict = (vaultPath: string, panes: ThreeWayPanes) => ({
+      async prompt(onChoice: (choice: { decision: 'keep-mine' }) => void) {
+        recorded.push({ vaultPath, panes });
+        const choice = { decision: 'keep-mine' } as const;
+        onChoice(choice);
+        return choice;
+      },
+      close() {},
+    });
     const bobConflictResolver = new ConflictResolver(
       new RpcRemoteFsClient(reader.conn.rpc),
       bobReadCache,

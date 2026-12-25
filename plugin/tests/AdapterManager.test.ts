@@ -796,33 +796,162 @@ it('keeps a confirmed append completed if the local materialized-note stat fails
   expect(await h.surface.promises.readFile(target, 'utf8')).toBe('warm!');
 });
 
-it('acknowledges a cancel chosen while current when recovery starts before the modal promise unwinds', async () => {
-  const h = harness({}, false);
-  const queueDir = path.join(h.root, '.custom', 'plugins', 'remote-ssh', 'queue');
-  const queue = await OfflineQueue.open(queueDir);
-  await queue.enqueue({ kind: 'writeBinary', path: 'note.md', contentBase64: 'IQ==', expectedMtime: 1 });
-  const cancelReady = deferred<() => void>();
-  function makeElement(_tag?: string, options?: { text?: string }) {
+function captureConflictModal() {
+  const buttons = new Map<string, () => void>();
+  let editor: { value: string } | undefined;
+  function makeElement(tag?: string, options?: { text?: string }) {
     const element = {
-      appendChild() {}, appendText() {}, empty() {}, setText() {},
-      createDiv: makeElement, createEl: makeElement, onclick: undefined as (() => void) | undefined,
+      appendChild() {}, appendText() {}, empty() {}, setText() {}, addClass() {},
+      createDiv: makeElement, createEl: makeElement, createSpan: makeElement,
+      value: '', onclick: undefined as (() => void) | undefined,
+      addEventListener(_event: string, handler: () => void) { this.onclick = handler; },
     };
-    if (options?.text === 'Cancel') cancelReady.resolve(() => element.onclick!());
+    if (tag === 'button') buttons.set(options!.text!, () => element.onclick!());
+    if (tag === 'textarea') editor = element;
     return element;
   }
   vi.stubGlobal('document', { createElement: makeElement });
-  h.remote.writeBinary.mockRejectedValueOnce(Object.assign(new Error('precondition failed'), { code: -32020 }));
+  const opened = deferred<obsidian.Modal>();
+  const open = vi.spyOn(obsidian.Modal.prototype, 'open').mockImplementation(function (this: obsidian.Modal) {
+    this.onOpen();
+    opened.resolve(this);
+  });
+  cleanup.push(() => open.mockRestore());
+  function click(label: string) {
+    const button = buttons.get(label);
+    expect(button).toBeDefined();
+    button!();
+  }
+  return { opened, click, open, get editor() { return editor; } };
+}
 
+it('blocks a live overwrite from a prompt opened on the previous transport', async () => {
+  const h = harness({}, false);
   expect(await h.mgr.patch()).toBe(true);
-  const replay = h.mgr.replayOfflineQueue('after-connect');
-  const clickCancel = await cancelReady.promise;
-  expect(h.mgr.dataAdapter!.isReconnecting()).toBe(false);
-  clickCancel();
-  queueMicrotask(() => h.mgr.pauseForReconnect({}));
-  await replay;
-  expect(h.mgr.dataAdapter!.isReconnecting()).toBe(true);
+  const adapter = h.mgr.dataAdapter!;
+  await adapter.readBinary('note.md');
+  h.remote.writeBinary.mockRejectedValueOnce(Object.assign(new Error('remote changed'), { code: -32020 }));
+  const { opened, click } = captureConflictModal();
+  const save = adapter.writeBinary('note.md', new ArrayBuffer(5));
+  const rejected = expect(save).rejects.toThrow('reconnecting');
+  await opened.promise;
+  const run = {};
+  h.mgr.pauseForReconnect(run);
+  await h.mgr.handoffReconnect(run, h.conn.getAdapterTransport());
+  expect(h.mgr.finishReconnect(run)).toBe(true);
+  click('Overwrite remote');
+  await rejected;
   expect(h.remote.writeBinary).toHaveBeenCalledOnce();
-  expect((await OfflineQueue.open(queueDir)).pending()).toEqual([]);
+  expect(h.vault.trigger).not.toHaveBeenCalled();
+});
+
+async function openConflict(kind: 'write' | 'writeBinary', queueNext = false) {
+  const h = harness({}, false);
+  const dir = path.join(h.root, '.custom', 'plugins', 'remote-ssh', 'queue');
+  const queue = await OfflineQueue.open(dir);
+  const op = { kind, path: 'note.md', contentBase64: Buffer.from('offline').toString('base64'), expectedMtime: 1 };
+  await queue.enqueue(op);
+  if (queueNext) await queue.enqueue({ ...op, path: 'second.md' });
+  expect(await h.mgr.patch()).toBe(true);
+  if (kind === 'write') await h.mgr.dataAdapter!.read(op.path);
+  h.remote.readBinary.mockResolvedValue(Buffer.from('remote'));
+  h.remote.writeBinary.mockRejectedValueOnce(Object.assign(new Error('remote changed'), { code: -32020 }));
+  const prompt = captureConflictModal();
+  const replay = h.mgr.replayOfflineQueue('after-connect');
+  const modal = await Promise.race([prompt.opened.promise, replay]);
+  if (!modal) throw new Error('Replay finished without opening the expected conflict');
+  return { ...h, dir, op, replay, modal, ...prompt };
+}
+
+it.each([
+  ['write', 'Cancel'],
+  ['write', 'Keep theirs'],
+  ['write', 'dismiss'],
+  ['writeBinary', 'Cancel'],
+  ['writeBinary', 'dismiss'],
+] as const)('acknowledges %s %s exactly once when recovery immediately follows', async (kind, action) => {
+  const h = await openConflict(kind);
+  const run = {};
+  if (action === 'dismiss') h.modal.close();
+  else h.click(action);
+  h.mgr.pauseForReconnect(run);
+  await h.replay;
+  expect((await OfflineQueue.open(h.dir)).pending()).toEqual([]);
+  await h.mgr.handoffReconnect(run, h.conn.getAdapterTransport());
+  expect(h.mgr.finishReconnect(run)).toBe(true);
+  await h.mgr.replayOfflineQueue('after-reconnect');
+  expect(h.open).toHaveBeenCalledOnce();
+  expect(h.remote.writeBinary).toHaveBeenCalledOnce();
+  expect(h.vault.trigger).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['write', 'Keep mine'],
+  ['writeBinary', 'Overwrite remote'],
+] as const)('recovery dismisses %s before a late %s and retains FIFO order', async (kind, late) => {
+  const h = await openConflict(kind, true);
+  h.mgr.pauseForReconnect({});
+  await h.replay;
+  h.click(late);
+  await Promise.resolve();
+  expect((await OfflineQueue.open(h.dir)).pending().map(e => e.op)).toEqual([
+    h.op, { ...h.op, path: 'second.md' },
+  ]);
+  expect(h.remote.writeBinary).toHaveBeenCalledOnce();
+  expect(h.vault.trigger).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['write', 'Keep mine'],
+  ['write', 'Save merged'],
+  ['writeBinary', 'Overwrite remote'],
+] as const)('an interrupted %s approval for %s cannot start a retry', async (kind, action) => {
+  const h = await openConflict(kind);
+  h.click(action);
+  h.mgr.pauseForReconnect({});
+  await h.replay;
+  expect(h.remote.writeBinary).toHaveBeenCalledOnce();
+  expect(h.vault.trigger).not.toHaveBeenCalled();
+  expect((await OfflineQueue.open(h.dir)).pending().map(entry => entry.op)).toEqual([h.op]);
+});
+
+it.each([
+  ['write', 'Keep mine'],
+  ['write', 'Save merged'],
+  ['writeBinary', 'Overwrite remote'],
+] as const)('retains the failed %s retry for %s', async (kind, action) => {
+  const h = await openConflict(kind);
+  h.remote.writeBinary.mockRejectedValueOnce(new Error('upload failed'));
+  h.click(action);
+  await h.replay;
+  expect(h.remote.writeBinary).toHaveBeenCalledTimes(2);
+  expect(h.vault.trigger).not.toHaveBeenCalled();
+  expect((await OfflineQueue.open(h.dir)).pending().map(e => e.op)).toEqual([h.op]);
+});
+
+it('counts a confirmed conflict write when recovery starts during stat', async () => {
+  const h = await openConflict('writeBinary');
+  h.remote.stat.mockImplementationOnce(async () => {
+    h.mgr.pauseForReconnect({});
+    return fileStat;
+  });
+  h.click('Overwrite remote');
+  await h.replay;
+  expect(h.mgr.dataAdapter!.isReconnecting()).toBe(true);
+  expect(h.remote.writeBinary).toHaveBeenCalledTimes(2);
+  expect((await OfflineQueue.open(h.dir)).pending()).toEqual([]);
+  expect(h.vault.trigger).not.toHaveBeenCalled();
+});
+
+it('uses the installed merge result for subsequent reads', async () => {
+  const h = await openConflict('write');
+  h.remote.stat.mockResolvedValue({ ...fileStat, size: 8 });
+  h.editor!.value = 'combined';
+  h.click('Save merged');
+  await h.replay;
+  expect(h.remote.writeBinary.mock.calls[1][1].toString()).toBe('combined');
+  expect(await h.mgr.dataAdapter!.read('note.md')).toBe('combined');
+  expect((await OfflineQueue.open(h.dir)).pending()).toEqual([]);
 });
 
 it('persists an acknowledgement retried after a partial journal append', async () => {
