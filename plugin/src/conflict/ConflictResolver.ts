@@ -16,81 +16,73 @@ export type TextConflictDecision =
   | { decision: 'merged'; content: string }
   | { decision: 'cancel' };
 
-export type WriteConflictCallback = (
-  vaultPath: string,
-  signal?: AbortSignal,
-  onDecline?: () => void,
-) => Promise<boolean>;
-export type TextConflictCallback = (
-  vaultPath: string,
-  panes: ThreeWayPanes,
-  signal?: AbortSignal,
-  onDecline?: () => void,
-) => Promise<TextConflictDecision>;
+export interface ConflictPrompt<T> {
+  prompt(onChoice: (choice: T) => void): Promise<T>;
+  close(): void;
+}
+
+export type WriteConflictPrompt = (vaultPath: string) => ConflictPrompt<boolean>;
+export type TextConflictPrompt = (vaultPath: string, panes: ThreeWayPanes) => ConflictPrompt<TextConflictDecision>;
+
+export type WriteResult =
+  | { status: 'written'; data: Buffer }
+  | { status: 'declined'; error: unknown };
 
 export interface ConnectedWriteRequest {
   signal: AbortSignal;
   isCurrent: () => boolean;
   checkConnected: () => void;
   validateMerge?: (content: string) => void;
-  onDecline?: () => void;
 }
 
-interface ConflictTransport {
-  client: RemoteFsClient;
-  request?: ConnectedWriteRequest;
-}
-
-async function waitForDecision<T>(decision: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return decision;
+// A click can precede recovery by less than a microtask. Accept the first
+// delivery synchronously, even when the prompt also returns that choice.
+async function ask<T>(modal: ConflictPrompt<T>, cancel: T, request?: ConnectedWriteRequest): Promise<T> {
+  request?.checkConnected();
+  const signal = request?.signal;
   let abort!: () => void;
-  const cancelled = new Promise<never>((_resolve, reject) => {
-    abort = () => reject(asError(signal.reason));
-    signal.addEventListener('abort', abort, { once: true });
-    if (signal.aborted) abort();
-  });
   try {
-    return await Promise.race([decision, cancelled]);
+    return await new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const choose = (choice: T) => {
+        if (settled) return;
+        settled = true;
+        try {
+          request?.checkConnected();
+          resolve(choice);
+        } catch (error) {
+          reject(asError(error));
+        }
+      };
+      abort = () => {
+        if (settled) return;
+        // Both modal close handlers report Cancel, even during recovery.
+        settled = true;
+        reject(asError(signal?.reason));
+        modal.close();
+      };
+      signal?.addEventListener('abort', abort, { once: true });
+      modal.prompt(choose).then(choose, () => choose(cancel));
+    });
   } finally {
-    signal.removeEventListener('abort', abort);
+    signal?.removeEventListener('abort', abort);
   }
 }
 
-/**
- * Handles write-conflict resolution when the remote file changed since
- * the user's last read (PreconditionFailed).
- *
- * Two paths:
- *   1. **3-way merge** — when `onTextConflict` is wired AND an ancestor
- *      snapshot exists, the user sees (ancestor / mine / theirs) and can
- *      keep-mine, keep-theirs, hand-merge, or cancel.
- *   2. **Two-choice fallback** — binary writes, or text writes without
- *      an ancestor, surface a simple overwrite-or-cancel modal.
- */
+/** Resolve a failed expected-mtime write against the transport that received it. */
 export class ConflictResolver {
-  private client: RemoteFsClient;
-
   constructor(
-    client: RemoteFsClient,
+    private client: RemoteFsClient,
     private readonly readCache: ReadCache,
     private readonly ancestorTracker: AncestorTracker | null,
-    private readonly onTextConflict: TextConflictCallback | null,
-    private readonly onWriteConflict: WriteConflictCallback | null,
-  ) {
-    this.client = client;
-  }
+    private readonly textPrompt: TextConflictPrompt | null,
+    private readonly writePrompt: WriteConflictPrompt | null,
+  ) {}
 
   swapClient(newClient: RemoteFsClient): void {
     this.client = newClient;
   }
 
-  /**
-   * Run the conflict-resolution stack (text 3-way → legacy two-choice
-   * → rethrow). Returns the data that was actually written, which may
-   * differ from the original write when the user chose `merged`. On
-   * cancel / keep-theirs / no-callback, throws the original error so
-   * the caller's outer try/catch in `writeBuffer` re-surfaces it.
-   */
   async resolve(
     normalizedPath: string,
     remote: string,
@@ -98,88 +90,107 @@ export class ConflictResolver {
     isText: boolean,
     originalError: unknown,
     request?: ConnectedWriteRequest,
-  ): Promise<Buffer> {
-    const transport = { client: this.client, request };
-    if (isText && this.ancestorTracker && this.onTextConflict) {
-      const ancestor = this.ancestorTracker.get(normalizedPath);
-      if (ancestor !== null) {
-        let theirsBuf: Buffer;
-        try {
-          theirsBuf = await transport.client.readBinary(remote);
-        } catch (re) {
-          request?.checkConnected();
-          logger.warn(
-            `ConflictResolver: re-read of "${remote}" failed (${errorMessage(re)}); ` +
-            'falling back to the two-choice modal',
-          );
-          return await this.fallbackTwoChoice(normalizedPath, remote, mine, originalError, transport);
-        }
-        request?.checkConnected();
-        const prompt = this.onTextConflict(normalizedPath, {
-          ancestor: ancestor.content,
-          mine:     mine.toString('utf8'),
-          theirs:   theirsBuf.toString('utf8'),
-        }, request?.signal, request?.onDecline).catch(() => ({ decision: 'cancel' as const }));
-        const decision = await waitForDecision(prompt, request?.signal);
-        request?.checkConnected();
+  ): Promise<WriteResult> {
+    const { client } = this;
+    const declined = { status: 'declined' as const, error: originalError };
+    request?.checkConnected();
+    const ancestor = isText && this.ancestorTracker?.get(normalizedPath);
+    const snapshot = ancestor && this.textPrompt ? await this.reread(client, remote, request) : null;
+    request?.checkConnected();
 
-        switch (decision.decision) {
-          case 'keep-mine':
-            await transport.client.writeBinary(remote, mine, undefined, request?.checkConnected);
-            return mine;
-          case 'merged': {
-            request?.validateMerge?.(decision.content);
-            const merged = Buffer.from(decision.content, 'utf8');
-            await transport.client.writeBinary(remote, merged, undefined, request?.checkConnected);
-            return merged;
-          }
-          case 'keep-theirs': {
-            request?.onDecline?.();
-            let mtime = 0;
+    let data = mine;
+    let expectedMtime: number | undefined;
+    if (ancestor && snapshot && this.textPrompt) {
+      const theirs = snapshot.data;
+      const modal = this.textPrompt(normalizedPath, {
+        ancestor: ancestor.content,
+        mine: mine.toString('utf8'),
+        theirs: theirs.toString('utf8'),
+      });
+      const choice = await ask<TextConflictDecision>(modal, { decision: 'cancel' }, request);
+      if (choice.decision === 'keep-theirs') {
+        // The choice completes the edit. Check the version before caching.
+        if (request && !request.isCurrent()) return declined;
+        let mtime = 0;
+        let bytes = theirs;
+        try {
+          const current = await client.stat(remote);
+          if (current.mtime !== 0 && snapshot.mtime) {
+            // Never stamp the displayed bytes with a newer edit's mtime.
+            // A version mismatch forces the next read to fetch fresh bytes.
+            mtime = snapshot.mtime;
+          } else if (current.mtime !== 0) {
+            // The snapshot lost its generation (a swallowed stat, or mtime 0).
+            // Caching 0 makes the next save unconditional: the daemon skips
+            // the precondition when expectedMtime is zero.
+            let fresh: { data: Buffer; mtime: number } | null = null;
             try {
-              const s = await transport.client.stat(remote);
-              mtime = s.mtime;
-            } catch { /* best effort */ }
-            request?.checkConnected();
-            this.readCache.put(remote, theirsBuf, mtime);
-            if (this.ancestorTracker) {
-              this.ancestorTracker.remember(normalizedPath, theirsBuf.toString('utf8'), mtime);
+              fresh = await this.readPaired(client, remote);
+            } catch {
+              return declined;
             }
-            throw originalError;
+            if (request && !request.isCurrent()) return declined;
+            if (!fresh) return declined;
+            bytes = fresh.data;
+            mtime = fresh.mtime;
           }
-          case 'cancel':
-            request?.onDecline?.();
-            throw originalError;
-        }
+        } catch { /* best effort */ }
+        if (request && !request.isCurrent()) return declined;
+        this.readCache.put(remote, bytes, mtime);
+        this.ancestorTracker?.remember(normalizedPath, bytes.toString('utf8'), mtime);
+        return declined;
       }
+      if (choice.decision === 'cancel') return declined;
+      if (choice.decision === 'merged') {
+        request?.checkConnected();
+        request?.validateMerge?.(choice.content);
+        // Bind a hand merge to the pane's version. The daemon treats
+        // zero as an unconditional overwrite.
+        if (!snapshot.mtime) throw originalError;
+        expectedMtime = snapshot.mtime;
+        data = Buffer.from(choice.content, 'utf8');
+      }
+    } else if (!this.writePrompt || !await ask(this.writePrompt(normalizedPath), false, request)) {
+      return declined;
     }
-    return await this.fallbackTwoChoice(normalizedPath, remote, mine, originalError, transport);
+
+    request?.checkConnected();
+    await client.writeBinary(remote, data, expectedMtime, request?.checkConnected);
+    return { status: 'written', data };
   }
 
-  /**
-   * Two-choice (overwrite / cancel) conflict path — the binary
-   * fallback and the no-ancestor fallback for text. Throws on
-   * cancel; returns `mine` on overwrite.
-   */
-  private async fallbackTwoChoice(
-    normalizedPath: string,
-    remote: string,
-    mine: Buffer,
-    originalError: unknown,
-    { client, request }: ConflictTransport,
-  ): Promise<Buffer> {
-    if (!this.onWriteConflict) {
-      request?.onDecline?.();
-      throw originalError;
+  /** Bytes and a non-zero mtime from one generation. Null when they cannot be paired. */
+  private async readPaired(
+    client: RemoteFsClient, remote: string,
+  ): Promise<{ data: Buffer; mtime: number } | null> {
+    if (client.readBinaryWithMtime) {
+      const fresh = await client.readBinaryWithMtime(remote);
+      return fresh.mtime ? { data: fresh.data, mtime: fresh.mtime } : null;
     }
-    const prompt = this.onWriteConflict(normalizedPath, request?.signal, request?.onDecline).catch(() => false);
-    const overwrite = await waitForDecision(prompt, request?.signal);
-    request?.checkConnected();
-    if (!overwrite) {
-      request?.onDecline?.();
-      throw originalError;
+    const before = await client.stat(remote).then(s => s.mtime, () => 0);
+    const data = await client.readBinary(remote);
+    const after = await client.stat(remote).then(s => s.mtime, () => 0);
+    if (!before || before !== after) return null;
+    return { data, mtime: after };
+  }
+
+  private async reread(
+    client: RemoteFsClient, remote: string, request?: ConnectedWriteRequest,
+  ): Promise<{ data: Buffer; mtime?: number } | null> {
+    try {
+      if (client.readBinaryWithMtime) return await client.readBinaryWithMtime(remote);
+      // With separate requests, taking the timestamp first errs on the
+      // side of rejecting a merge if the file changes during the read.
+      const mtime = await client.stat(remote).then(s => s.mtime, () => undefined);
+      request?.checkConnected();
+      return { data: await client.readBinary(remote), mtime };
+    } catch (e) {
+      request?.checkConnected();
+      logger.warn(
+        `ConflictResolver: re-read of "${remote}" failed (${errorMessage(e)}); ` +
+        'falling back to the two-choice modal',
+      );
+      return null;
     }
-    await client.writeBinary(remote, mine, undefined, request?.checkConnected);
-    return mine;
   }
 }

@@ -34,7 +34,7 @@ import type { PathMapper } from '../path/PathMapper';
 import type { ResourceBridge } from './ResourceBridge';
 import type { RemoteEntry, RemoteStat } from '../types';
 import type { AncestorTracker } from '../conflict/AncestorTracker';
-import type { ConflictResolver, ConnectedWriteRequest } from '../conflict/ConflictResolver';
+import type { ConflictResolver, ConnectedWriteRequest, WriteResult } from '../conflict/ConflictResolver';
 import type { OfflineQueue, QueuedOp } from '../offline/OfflineQueue';
 import type { ReplayOutcome } from '../offline/QueueReplayer';
 import type { TransferTracker } from '../util/TransferTracker';
@@ -44,6 +44,11 @@ import { isPreconditionFailed } from '../proto/rpcError';
 import { errorMessage } from "../util/errorMessage";
 
 export type { ThreeWayPanes, TextConflictDecision } from '../conflict/ConflictResolver';
+
+function committedBytes(result: WriteResult): Buffer {
+  if (result.status === 'declined') throw result.error;
+  return result.data;
+}
 
 type QueuedMutation = Exclude<QueuedOp, { contentBase64: string }>;
 
@@ -574,7 +579,7 @@ export class SftpDataAdapter {
         await this.queueOrThrowText(normalizedPath, data);
         return;
       }
-      await this.writeBuffer(normalizedPath, Buffer.from(data, 'utf8'), true);
+      committedBytes(await this.writeBuffer(normalizedPath, Buffer.from(data, 'utf8'), true));
     } finally {
       perfTracer.end(__t1, { op: 'write', path: normalizedPath, bytes: data.length });
     }
@@ -590,7 +595,7 @@ export class SftpDataAdapter {
       normalizedPath, Buffer.from(data, 'utf8'), true, { request, mirrorConfig: false },
     );
     request.checkConnected();
-    return committed.toString('utf8');
+    return committedBytes(committed).toString('utf8');
   }
 
   async writeBinary(normalizedPath: string, data: ArrayBuffer, _options?: DataWriteOptions): Promise<void> {
@@ -600,7 +605,7 @@ export class SftpDataAdapter {
         await this.queueOrThrowBinary(normalizedPath, Buffer.from(data));
         return;
       }
-      await this.writeBuffer(normalizedPath, Buffer.from(data), false);
+      committedBytes(await this.writeBuffer(normalizedPath, Buffer.from(data), false));
     } finally {
       perfTracer.end(__t1, { op: 'writeBinary', path: normalizedPath, bytes: data.byteLength });
     }
@@ -625,7 +630,7 @@ export class SftpDataAdapter {
       const queued = this.reconnecting;
       const merged = await this.appendBytes(normalizedPath, Buffer.from(data));
       if (queued) await this.queueOrThrowBinary(normalizedPath, merged);
-      else await this.writeBuffer(normalizedPath, merged, false);
+      else committedBytes(await this.writeBuffer(normalizedPath, merged, false));
     } finally {
       perfTracer.end(__t1, { op: 'appendBinary', path: normalizedPath, bytes: data.byteLength });
     }
@@ -720,8 +725,8 @@ export class SftpDataAdapter {
    *
    * Outcomes:
    *
-   *   - `ok` — the op landed cleanly (or the user picked
-   *     `keep-mine` / `merged` in the 3-way modal).
+   *   - `ok` — the remote confirmed the operation, including any
+   *     overwrite or merged write after a conflict.
    *   - `conflict` — the user cancelled the conflict modal or chose
    *     `keep-theirs`; the op should be considered NOT-fulfilled,
    *     but the queue entry can still be marked completed because
@@ -730,36 +735,33 @@ export class SftpDataAdapter {
    *     queue entry stays pending so the next reconnect can retry.
    */
   async replayQueuedOp(op: QueuedOp, signal = new AbortController().signal): Promise<ReplayOutcome> {
-    let declined = false;
-    const connected = this.connectedRequest(signal);
-    const request: ConnectedWriteRequest = {
-      ...connected,
-      onDecline: () => { if (connected.isCurrent()) declined = true; },
-    };
+    const request = this.connectedRequest(signal);
     try {
+      let write: WriteResult;
       switch (op.kind) {
         case 'write':
         case 'writeBinary': {
           const data = Buffer.from(op.contentBase64, 'base64');
-          await this.writeBuffer(op.path, data, op.kind === 'write', { expectedMtime: op.expectedMtime, request });
+          write = await this.writeBuffer(op.path, data, op.kind === 'write', { expectedMtime: op.expectedMtime, request });
           break;
         }
         case 'append': {
           const merged = await this.appendText(op.path, Buffer.from(op.contentBase64, 'base64').toString('utf8'), request);
-          await this.writeBuffer(op.path, Buffer.from(merged), true, { request });
+          write = await this.writeBuffer(op.path, Buffer.from(merged), true, { request });
           break;
         }
         case 'appendBinary': {
           const merged = await this.appendBytes(op.path, Buffer.from(op.contentBase64, 'base64'), request);
-          await this.writeBuffer(op.path, merged, false, { request });
+          write = await this.writeBuffer(op.path, merged, false, { request });
           break;
         }
         default:
           await this.mutate(op, request);
+          return { result: 'ok' };
       }
-      return { result: 'ok' };
+      return { result: write.status === 'written' ? 'ok' : 'conflict' };
     } catch (e) {
-      return declined ? { result: 'conflict' } : { result: 'error', message: errorMessage(e) };
+      return { result: 'error', message: errorMessage(e) };
     }
   }
 
@@ -1085,15 +1087,16 @@ export class SftpDataAdapter {
     isText: boolean,
     { expectedMtime: override, request, mirrorConfig = true }:
       { expectedMtime?: number; request?: ConnectedWriteRequest; mirrorConfig?: boolean } = {},
-  ): Promise<Buffer> {
-    const checkConnected = request?.checkConnected;
-    checkConnected?.();
+  ): Promise<WriteResult> {
+    const connection = request ?? this.connectedRequest(new AbortController().signal);
+    const { checkConnected } = connection;
+    checkConnected();
     const { client } = this;
     const remote = this.toRemote(normalizedPath);
     const parent = parentDirRemote(remote);
     if (parent && parent !== remote) {
       await client.mkdirp(parent, checkConnected);
-      checkConnected?.();
+      checkConnected();
     }
 
     const cached = this.readCache.peek(remote);
@@ -1104,23 +1107,23 @@ export class SftpDataAdapter {
       try {
         await client.writeBinary(remote, writtenData, expectedMtime, checkConnected);
       } catch (e) {
-        checkConnected?.();
         if (expectedMtime === undefined || !isPreconditionFailed(e)) throw e;
-        if (!this.conflictResolver) {
-          request?.onDecline?.();
-          throw e;
-        }
-        writtenData = await this.conflictResolver.resolve(
-          normalizedPath, remote, writtenData, isText, e, request,
+        checkConnected();
+        if (!this.conflictResolver) return { status: 'declined', error: e };
+        const outcome = await this.conflictResolver.resolve(
+          normalizedPath, remote, data, isText, e, connection,
         );
+        if (outcome.status === 'declined') return outcome;
+        writtenData = outcome.data;
       }
     } finally {
       this.transferTracker?.end(txId);
     }
 
+    const result: WriteResult = { status: 'written', data: writtenData };
     // The remote now holds `writtenData`. Mirror it onto the local shadow
     // disk too, so the next Obsidian start reads the real settings (#342/#429).
-    if (request && !request.isCurrent()) return writtenData;
+    if (!connection.isCurrent()) return result;
     if (mirrorConfig && !request) this.writeThroughConfig(normalizedPath, writtenData);
 
     let mtime = 0;
@@ -1128,16 +1131,16 @@ export class SftpDataAdapter {
       const s = await client.stat(remote);
       mtime = s.mtime;
     } catch (e) {
-      if (request && !request.isCurrent()) return writtenData;
+      if (!connection.isCurrent()) return result;
       logger.warn(`stat-after-write failed for "${remote}": ${errorMessage(e)}`);
     }
-    if (request && !request.isCurrent()) return writtenData;
+    if (!connection.isCurrent()) return result;
     if (mirrorConfig && request) this.writeThroughConfig(normalizedPath, writtenData);
     this.cacheRemoteBytes(normalizedPath, remote, writtenData, mtime);
     this.dirCache.invalidate(parent);
     if (isText) this.ancestorTracker?.remember(normalizedPath, writtenData.toString('utf8'), mtime);
     this.applied([normalizedPath], r => r.reflectWrite(normalizedPath));
-    return writtenData;
+    return result;
   }
 
   private connectedRequest(signal: AbortSignal): ConnectedWriteRequest {

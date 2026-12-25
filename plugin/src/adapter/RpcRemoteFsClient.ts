@@ -51,8 +51,12 @@ export class RpcRemoteFsClient implements RemoteFsClient {
   }
 
   async readBinary(path: string): Promise<Buffer> {
+    return (await this.readBinaryWithMtime(path)).data;
+  }
+
+  async readBinaryWithMtime(path: string): Promise<{ data: Buffer; mtime: number }> {
     const r = await this.rpc.call('fs.readBinary', { path });
-    return Buffer.from(r.contentBase64, 'base64');
+    return { data: Buffer.from(r.contentBase64, 'base64'), mtime: r.mtime };
   }
 
   /**
