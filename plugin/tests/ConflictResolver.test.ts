@@ -178,6 +178,46 @@ describe('ConflictResolver.swapClient', () => {
 // ─── 3-way text conflict ─────────────────────────────────────────────────────
 
 describe('ConflictResolver.resolve — 3-way text path', () => {
+  it.each([true, false])('does not open either prompt after an interrupted reread (success: %s)', async success => {
+    const { controller, request } = connectedAttempt();
+    const started = deferred<void>();
+    const read = deferred<Buffer>();
+    const tracker = new AncestorTracker();
+    tracker.remember(NORM_PATH, 'base', 1);
+    const client = makeClient({ readBinary: () => { started.resolve(); return read.promise; } });
+    const merge = vi.fn(() => answering({ decision: 'cancel' }));
+    const overwrite = vi.fn(() => answering(false));
+    const resolver = new ConflictResolver(client, new ReadCache(), tracker, merge, overwrite);
+    const result = resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, true, ORIGINAL_ERROR, request);
+    await started.promise;
+    controller.abort(new Error('retired'));
+    if (success) read.resolve(Buffer.from('remote'));
+    else read.reject(new Error('read failed'));
+    await expect(result).rejects.toThrow('retired');
+    expect(merge).not.toHaveBeenCalled();
+    expect(overwrite).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('waits for the remote retry through recovery (confirmed: %s)', async confirmed => {
+    const { controller, request } = connectedAttempt();
+    const started = deferred<void>();
+    const upload = deferred<void>();
+    const { resolver } = makeText3Way(async () => ({ decision: 'keep-mine' }), {
+      writeBinary: () => { started.resolve(); return upload.promise; },
+    });
+    const result = resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, true, ORIGINAL_ERROR, request);
+    await started.promise;
+    controller.abort(new Error('retired'));
+    if (confirmed) {
+      upload.resolve();
+      await expect(result).resolves.toEqual({ status: 'written', data: MINE });
+    } else {
+      const error = new Error('upload failed');
+      upload.reject(error);
+      await expect(result).rejects.toBe(error);
+    }
+  });
+
   function makeText3Way(
     decision: () => Promise<TextConflictDecision>,
     clientOverrides?: Partial<RemoteFsClient>,
@@ -207,6 +247,29 @@ describe('ConflictResolver.resolve — 3-way text path', () => {
     expect(writeSpy).toHaveBeenCalledWith(REMOTE_PATH, MINE, undefined, undefined);
   });
 
+  it('refuses to overwrite a newer edit made while the merge pane was open', async () => {
+    let mtime = 2;
+    let remote = 'their first edit';
+    const { resolver } = makeText3Way(
+      async () => {
+        remote = 'their second edit';
+        mtime = 3;
+        return { decision: 'merged', content: 'merge based on first edit' };
+      },
+      {
+        readBinary: async () => Buffer.from(remote),
+        stat: async () => ({ mtime } as RemoteStat),
+        async writeBinary(_path, bytes, expected) {
+          if (expected !== undefined && expected !== mtime) throw Error('file changed');
+          remote = bytes.toString();
+        },
+      },
+    );
+    const result = resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, true, ORIGINAL_ERROR);
+    await expect(result).rejects.toThrow('file changed');
+    expect(remote).toBe('their second edit');
+  });
+
   it('merged: writes merged content and returns the merged buffer', async () => {
     const writeSpy = vi.fn(async () => {});
     const { resolver } = makeText3Way(
@@ -218,7 +281,7 @@ describe('ConflictResolver.resolve — 3-way text path', () => {
     expect(writeSpy).toHaveBeenCalledWith(
       REMOTE_PATH,
       Buffer.from('hand-merged result', 'utf8'),
-      undefined,
+      1000,
       undefined,
     );
   });

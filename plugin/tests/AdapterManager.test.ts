@@ -901,11 +901,13 @@ it.each([
   expect(h.vault.trigger).not.toHaveBeenCalled();
 });
 
-it.each([
+const approvalCases = [
   ['write', 'Keep mine'],
   ['write', 'Save merged'],
   ['writeBinary', 'Overwrite remote'],
-] as const)('an interrupted %s approval for %s cannot start a retry', async (kind, action) => {
+] as const;
+
+it.each(approvalCases)('an interrupted %s approval for %s cannot start a retry', async (kind, action) => {
   const h = await openConflict(kind);
   h.click(action);
   h.mgr.pauseForReconnect({});
@@ -915,11 +917,7 @@ it.each([
   expect((await OfflineQueue.open(h.dir)).pending().map(entry => entry.op)).toEqual([h.op]);
 });
 
-it.each([
-  ['write', 'Keep mine'],
-  ['write', 'Save merged'],
-  ['writeBinary', 'Overwrite remote'],
-] as const)('retains the failed %s retry for %s', async (kind, action) => {
+it.each(approvalCases)('retains the failed %s retry for %s', async (kind, action) => {
   const h = await openConflict(kind);
   h.remote.writeBinary.mockRejectedValueOnce(new Error('upload failed'));
   h.click(action);

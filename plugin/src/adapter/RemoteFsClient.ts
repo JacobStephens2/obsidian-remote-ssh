@@ -29,6 +29,8 @@ export interface RemoteFsClient {
   exists(path: string): Promise<boolean>;
   list(path: string): Promise<RemoteEntry[]>;
   readBinary(path: string): Promise<Buffer>;
+  /** The daemon includes the generation in the same response as the merge pane bytes. */
+  readBinaryWithMtime?(path: string): Promise<{ data: Buffer; mtime: number }>;
 
   // ─── write side ───────────────────────────────────────────────────────
   /**

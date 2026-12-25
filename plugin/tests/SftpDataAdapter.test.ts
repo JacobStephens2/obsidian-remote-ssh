@@ -152,6 +152,9 @@ function makeFakeClient(initial: {
     files, dirs,
     client: {
       stat, exists, list, readBinary,
+      async readBinaryWithMtime(p: string) {
+        return { data: await readBinary(p), mtime: files[p].mtime };
+      },
       writeBinary, mkdirp, rename, copy, remove, rmdir,
     } as unknown as import('../src/ssh/SftpClient').SftpClient,
     spies: { stat, exists, list, readBinary, writeBinary, mkdirp, rename, copy, remove, rmdir },
@@ -814,6 +817,30 @@ describe('SftpDataAdapter (read-side)', () => {
       return { fake, writeCalls };
     }
 
+    it('stops a live upload if the transport retires during parent directory creation', async () => {
+      const fake = makeFakeClient({});
+      const adapter = new SftpDataAdapter(fake.client, '/v', readCache, dirCache, 'v');
+      const prepared = deferred<void>();
+      fake.spies.mkdirp.mockReturnValueOnce(prepared.promise);
+      const save = adapter.write('dir/note.md', 'edit');
+      expect(fake.spies.mkdirp).toHaveBeenCalledOnce();
+      adapter.setReconnecting(true);
+      prepared.resolve();
+      await expect(save).rejects.toThrow('reconnecting');
+      expect(fake.spies.writeBinary).not.toHaveBeenCalled();
+    });
+
+    it('preserves a live upload error when recovery starts during the upload', async () => {
+      const fake = makeFakeClient({});
+      const adapter = new SftpDataAdapter(fake.client, '/v', readCache, dirCache, 'v');
+      const disk = new Error('disk full');
+      fake.spies.writeBinary.mockImplementationOnce(async () => {
+        adapter.setReconnecting(true);
+        throw disk;
+      });
+      await expect(adapter.write('note.md', 'edit')).rejects.toBe(disk);
+    });
+
     it('passes the cached mtime as expectedMtime when the path was recently read', async () => {
       const fake = makeFakeClient({
         files: { '/v/note.md': { data: Buffer.from('hi'), mtime: 7 } },
@@ -822,14 +849,14 @@ describe('SftpDataAdapter (read-side)', () => {
       await adapter.read('note.md'); // primes cache with mtime=7
       fake.spies.writeBinary.mockClear();
       await adapter.write('note.md', 'updated');
-      expect(fake.spies.writeBinary).toHaveBeenCalledWith('/v/note.md', expect.any(Buffer), 7, undefined);
+      expect(fake.spies.writeBinary).toHaveBeenCalledWith('/v/note.md', expect.any(Buffer), 7, expect.any(Function));
     });
 
     it('omits expectedMtime when the cache has no entry for the path', async () => {
       const fake = makeFakeClient({});
       const adapter = new SftpDataAdapter(fake.client, '/v', readCache, dirCache, 'v');
       await adapter.write('new.md', 'hello'); // first-touch write, no cache hit
-      expect(fake.spies.writeBinary).toHaveBeenCalledWith('/v/new.md', expect.any(Buffer), undefined, undefined);
+      expect(fake.spies.writeBinary).toHaveBeenCalledWith('/v/new.md', expect.any(Buffer), undefined, expect.any(Function));
     });
 
     it('asks overwrite prompt + retries without expectedMtime when user picks overwrite', async () => {
@@ -1022,6 +1049,7 @@ describe('SftpDataAdapter (read-side)', () => {
       });
       await adapter.write('note.md', 'mine');
       expect(writeCalls[1].data).toBe('mine + theirs handled');
+      expect(writeCalls[1].expected).toBe(200);
       expect(fake.files['/v/note.md'].data.toString('utf8')).toBe('mine + theirs handled');
     });
 
@@ -1052,7 +1080,7 @@ describe('SftpDataAdapter (read-side)', () => {
       fake.files[remote] = { data: Buffer.from('their second edit'), mtime: 2000 };
       await adapter.write('note.md', 'my second edit');
 
-      expect(fake.spies.writeBinary).toHaveBeenCalledWith(remote, Buffer.from('my second edit'), committedMtime, undefined);
+      expect(fake.spies.writeBinary).toHaveBeenCalledWith(remote, Buffer.from('my second edit'), committedMtime, expect.any(Function));
       expect(onText).toHaveBeenNthCalledWith(2, 'note.md', {
         ancestor: 'edited first merge',
         mine: 'my second edit',

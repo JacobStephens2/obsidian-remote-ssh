@@ -1089,14 +1089,14 @@ export class SftpDataAdapter {
       { expectedMtime?: number; request?: ConnectedWriteRequest; mirrorConfig?: boolean } = {},
   ): Promise<WriteResult> {
     const connection = request ?? this.connectedRequest(new AbortController().signal);
-    const checkConnected = request?.checkConnected;
-    checkConnected?.();
+    const { checkConnected } = connection;
+    checkConnected();
     const { client } = this;
     const remote = this.toRemote(normalizedPath);
     const parent = parentDirRemote(remote);
     if (parent && parent !== remote) {
       await client.mkdirp(parent, checkConnected);
-      checkConnected?.();
+      checkConnected();
     }
 
     const cached = this.readCache.peek(remote);
@@ -1107,8 +1107,8 @@ export class SftpDataAdapter {
       try {
         await client.writeBinary(remote, writtenData, expectedMtime, checkConnected);
       } catch (e) {
-        connection.checkConnected();
         if (expectedMtime === undefined || !isPreconditionFailed(e)) throw e;
+        checkConnected();
         if (!this.conflictResolver) return { status: 'declined', error: e };
         const outcome = await this.conflictResolver.resolve(
           normalizedPath, remote, data, isText, e, connection,

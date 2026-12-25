@@ -76,12 +76,15 @@ describe('RpcRemoteFsClient', () => {
     const client = new RpcRemoteFsClient(mockRpc({
       'fs.readBinary': () => ({
         contentBase64: Buffer.from([10, 20, 30]).toString('base64'),
-        mtime: 0,
+        mtime: 723,
         size: 3,
       }),
     }));
     const buf = await client.readBinary('x.bin');
     expect([...buf]).toEqual([10, 20, 30]);
+    await expect(client.readBinaryWithMtime('x.bin')).resolves.toEqual({
+      data: Buffer.from([10, 20, 30]), mtime: 723,
+    });
   });
 
   it('writeBinary base64-encodes the payload', async () => {

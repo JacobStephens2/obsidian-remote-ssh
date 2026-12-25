@@ -95,11 +95,13 @@ export class ConflictResolver {
     const declined = { status: 'declined' as const, error: originalError };
     request?.checkConnected();
     const ancestor = isText && this.ancestorTracker?.get(normalizedPath);
-    const theirs = ancestor && this.textPrompt ? await this.reread(client, remote) : null;
+    const snapshot = ancestor && this.textPrompt ? await this.reread(client, remote, request) : null;
     request?.checkConnected();
 
     let data = mine;
-    if (ancestor && theirs && this.textPrompt) {
+    let expectedMtime: number | undefined;
+    if (ancestor && snapshot && this.textPrompt) {
+      const theirs = snapshot.data;
       const modal = this.textPrompt(normalizedPath, {
         ancestor: ancestor.content,
         mine: mine.toString('utf8'),
@@ -122,6 +124,10 @@ export class ConflictResolver {
       if (choice.decision === 'merged') {
         request?.checkConnected();
         request?.validateMerge?.(choice.content);
+        // A hand merge incorporates the version shown in the pane. A
+        // subsequent remote change must surface as a failed retry.
+        if (snapshot.mtime === undefined) throw originalError;
+        expectedMtime = snapshot.mtime;
         data = Buffer.from(choice.content, 'utf8');
       }
     } else if (!this.writePrompt || !await ask(this.writePrompt(normalizedPath), false, request)) {
@@ -129,14 +135,22 @@ export class ConflictResolver {
     }
 
     request?.checkConnected();
-    await client.writeBinary(remote, data, undefined, request?.checkConnected);
+    await client.writeBinary(remote, data, expectedMtime, request?.checkConnected);
     return { status: 'written', data };
   }
 
-  private async reread(client: RemoteFsClient, remote: string): Promise<Buffer | null> {
+  private async reread(
+    client: RemoteFsClient, remote: string, request?: ConnectedWriteRequest,
+  ): Promise<{ data: Buffer; mtime?: number } | null> {
     try {
-      return await client.readBinary(remote);
+      if (client.readBinaryWithMtime) return await client.readBinaryWithMtime(remote);
+      // With separate requests, taking the timestamp first errs on the
+      // side of rejecting a merge if the file changes during the read.
+      const mtime = await client.stat(remote).then(s => s.mtime, () => undefined);
+      request?.checkConnected();
+      return { data: await client.readBinary(remote), mtime };
     } catch (e) {
+      request?.checkConnected();
       logger.warn(
         `ConflictResolver: re-read of "${remote}" failed (${errorMessage(e)}); ` +
         'falling back to the two-choice modal',
