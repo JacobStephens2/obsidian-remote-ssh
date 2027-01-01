@@ -1493,9 +1493,23 @@ describe('SftpDataAdapter (offline queue while reconnecting)', () => {
     expect(queue.pending()).toEqual([]);
   });
 
-  it('settles replay without publishing when the request retires after resolution', async () => {
+  async function prepareKeepTheirsReplay(Resolver = ConflictResolver) {
     const fake = makeFakeClient({ files: { '/v/note.md': { data: Buffer.from('original'), mtime: 100 } } });
     const tracker = new AncestorTracker();
+    const resolver = new Resolver(fake.client, () => answering({ decision: 'keep-theirs' }), null);
+    const adapter = new SftpDataAdapter(fake.client, '/v', readCache, dirCache, 'v', null, null, resolver, tracker);
+    await adapter.read('note.md');
+    fake.files['/v/note.md'] = { data: Buffer.from('remote edit'), mtime: 200 };
+    fake.spies.writeBinary.mockRejectedValueOnce(
+      Object.assign(new Error('precondition failed'), { code: ErrorCode.PreconditionFailed }),
+    );
+    const op = {
+      kind: 'write', path: 'note.md', contentBase64: 'bWluZQ==', expectedMtime: 100,
+    } as const;
+    return { adapter, fake, tracker, op };
+  }
+
+  it('settles replay without publishing when the request retires after resolution', async () => {
     const controller = new AbortController();
     class RetiringResolver extends ConflictResolver {
       override async resolve(...args: Parameters<ConflictResolver['resolve']>) {
@@ -1505,40 +1519,20 @@ describe('SftpDataAdapter (offline queue while reconnecting)', () => {
         return outcome;
       }
     }
-    const resolver = new RetiringResolver(fake.client, () => answering({ decision: 'keep-theirs' }), null);
-    const adapter = new SftpDataAdapter(fake.client, '/v', readCache, dirCache, 'v', null, null, resolver, tracker);
-    await adapter.read('note.md');
-    fake.files['/v/note.md'] = { data: Buffer.from('remote edit'), mtime: 200 };
-    fake.spies.writeBinary.mockRejectedValueOnce(
-      Object.assign(new Error('precondition failed'), { code: ErrorCode.PreconditionFailed }),
-    );
-    const result = await adapter.replayQueuedOp({
-      kind: 'write', path: 'note.md', contentBase64: 'bWluZQ==', expectedMtime: 100,
-    }, controller.signal);
-    expect(result).toEqual({ result: 'conflict' });
+    const { adapter, fake, op } = await prepareKeepTheirsReplay(RetiringResolver);
+    expect(await adapter.replayQueuedOp(op, controller.signal)).toEqual({ result: 'conflict' });
     adapter.setReconnecting(true);
     expect(await adapter.read('note.md')).toBe('original');
     expect(fake.spies.writeBinary).toHaveBeenCalledOnce();
   });
 
   it('keeps a confirmed keep-theirs decision when its follow-up stat outlives the transport', async () => {
-    const fake = makeFakeClient({ files: { '/v/note.md': { data: Buffer.from('original'), mtime: 100 } } });
-    const tracker = new AncestorTracker();
-    const resolver = new ConflictResolver(fake.client,
-      () => answering({ decision: 'keep-theirs' }), null);
-    const adapter = new SftpDataAdapter(fake.client, '/v', readCache, dirCache, 'v', null, null, resolver, tracker);
-    await adapter.read('note.md');
-    fake.files['/v/note.md'] = { data: Buffer.from('remote edit'), mtime: 200 };
-    fake.spies.writeBinary.mockRejectedValueOnce(
-      Object.assign(new Error('precondition failed'), { code: ErrorCode.PreconditionFailed }),
-    );
+    const { adapter, fake, op, tracker } = await prepareKeepTheirsReplay();
     const statStarted = deferred<void>();
     const stat = deferred<RemoteStat>();
     fake.spies.stat.mockImplementationOnce(() => { statStarted.resolve(); return stat.promise; });
     const controller = new AbortController();
-    const replay = adapter.replayQueuedOp({
-      kind: 'write', path: 'note.md', contentBase64: 'bWluZQ==', expectedMtime: 100,
-    }, controller.signal);
+    const replay = adapter.replayQueuedOp(op, controller.signal);
     await statStarted.promise;
     controller.abort();
     stat.resolve({ isFile: true, isDirectory: false, size: 11, mtime: 200 });
