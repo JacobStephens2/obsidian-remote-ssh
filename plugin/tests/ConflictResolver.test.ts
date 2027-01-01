@@ -1,7 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
 import { ConflictResolver, type TextConflictDecision } from '../src/conflict/ConflictResolver';
-import { AncestorTracker } from '../src/conflict/AncestorTracker';
-import { ReadCache } from '../src/cache/ReadCache';
 import type { RemoteFsClient } from '../src/adapter/RemoteFsClient';
 import type { RemoteStat } from '../src/types';
 import { answering } from './helpers/conflictPrompt';
@@ -31,6 +29,7 @@ const ORIGINAL_ERROR = new Error('PreconditionFailed');
 const MINE           = Buffer.from('my edit');
 const REMOTE_PATH    = 'vault/note.md';
 const NORM_PATH      = 'note.md';
+const ANCESTOR       = { content: 'base', mtime: 1 };
 
 function connectedAttempt() {
   const controller = new AbortController();
@@ -47,7 +46,7 @@ it('records the first current Cancel even if recovery starts before the promise 
   const { controller, request } = connectedAttempt();
   const answer = deferred<boolean>();
   const writeBinary = vi.fn(async () => {});
-  const resolver = new ConflictResolver(makeClient({ writeBinary }), new ReadCache(), null, null,
+  const resolver = new ConflictResolver(makeClient({ writeBinary }), null,
     () => ({
       prompt(choose) {
         choose(false);
@@ -57,7 +56,7 @@ it('records the first current Cancel even if recovery starts before the promise 
       },
       close() {},
     }));
-  const result = resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, false, ORIGINAL_ERROR, request);
+  const result = resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, null, ORIGINAL_ERROR, request);
   answer.resolve(true);
   await expect(result).resolves.toEqual({ status: 'declined', error: ORIGINAL_ERROR });
   expect(writeBinary).not.toHaveBeenCalled();
@@ -67,9 +66,6 @@ it.each([true, false])('aborts an unanswered prompt before close can cancel it (
   const { controller, request } = connectedAttempt();
   const opened = deferred<void>();
   const writeBinary = vi.fn(async () => {});
-  const tracker = new AncestorTracker();
-  tracker.remember(NORM_PATH, 'base', 1);
-  const cache = new ReadCache();
   let lateClick!: () => void;
   let lateAnswer!: () => void;
   let closed = false;
@@ -90,10 +86,10 @@ it.each([true, false])('aborts an unanswered prompt before close can cancel it (
       },
     };
   }
-  const resolver = new ConflictResolver(makeClient({ writeBinary }), cache, tracker,
+  const resolver = new ConflictResolver(makeClient({ writeBinary }),
     () => prompt<TextConflictDecision>({ decision: 'cancel' }, { decision: 'keep-theirs' }),
     () => prompt(false, true));
-  const result = resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, isText, ORIGINAL_ERROR, request);
+  const result = resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, isText ? ANCESTOR : null, ORIGINAL_ERROR, request);
   await opened.promise;
   controller.abort(new Error('retired'));
   await expect(result).rejects.toThrow('retired');
@@ -102,14 +98,12 @@ it.each([true, false])('aborts an unanswered prompt before close can cancel it (
   lateAnswer();
   await Promise.resolve();
   expect(writeBinary).not.toHaveBeenCalled();
-  expect(cache.peek(REMOTE_PATH)).toBeNull();
-  expect(tracker.get(NORM_PATH)?.content).toBe('base');
 });
 
 it('checks the connection again between an overwrite click and the retry', async () => {
   const { controller, request } = connectedAttempt();
   const writeBinary = vi.fn(async () => {});
-  const resolver = new ConflictResolver(makeClient({ writeBinary }), new ReadCache(), null, null,
+  const resolver = new ConflictResolver(makeClient({ writeBinary }), null,
     () => ({
       async prompt(choose) {
         choose(true);
@@ -118,26 +112,24 @@ it('checks the connection again between an overwrite click and the retry', async
       },
       close() {},
     }));
-  await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, false, ORIGINAL_ERROR, request))
+  await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, null, ORIGINAL_ERROR, request))
     .rejects.toThrow('retired');
   expect(writeBinary).not.toHaveBeenCalled();
 });
 
 it('keeps concurrent attempts independent when the merge answers out of order', async () => {
-  const tracker = new AncestorTracker();
-  tracker.remember(NORM_PATH, 'base', 1);
   const writeBinary = vi.fn(async () => {});
   const opened = deferred<(decision: TextConflictDecision) => void>();
   const answer = deferred<TextConflictDecision>();
-  const resolver = new ConflictResolver(makeClient({ writeBinary }), new ReadCache(), tracker,
+  const resolver = new ConflictResolver(makeClient({ writeBinary }),
     () => ({
       prompt(choose) { opened.resolve(choose); return answer.promise; },
       close() {},
     }),
     () => answering(false));
-  const text = resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, true, ORIGINAL_ERROR);
+  const text = resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, ANCESTOR, ORIGINAL_ERROR);
   const click = await opened.promise;
-  const binary = resolver.resolve('photo.png', 'vault/photo.png', MINE, false, ORIGINAL_ERROR);
+  const binary = resolver.resolve('photo.png', 'vault/photo.png', MINE, null, ORIGINAL_ERROR);
   click({ decision: 'merged', content: 'both edits' });
   click({ decision: 'cancel' });
   answer.resolve({ decision: 'keep-mine' });
@@ -150,9 +142,6 @@ it('keeps concurrent attempts independent when the merge answers out of order', 
 
 describe('ConflictResolver.swapClient', () => {
   it('switches the client used for subsequent resolves', async () => {
-    const tracker = new AncestorTracker();
-    tracker.remember(NORM_PATH, 'ancestor text', 500);
-
     const firstWrite  = vi.fn(async () => {});
     const secondWrite = vi.fn(async () => {});
 
@@ -161,14 +150,12 @@ describe('ConflictResolver.swapClient', () => {
 
     const resolver = new ConflictResolver(
       first,
-      new ReadCache(),
-      tracker,
       () => answering({ decision: 'keep-mine' }),
       null,
     );
 
     resolver.swapClient(second);
-    await resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, true, ORIGINAL_ERROR);
+    await resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, ANCESTOR, ORIGINAL_ERROR);
 
     expect(firstWrite).not.toHaveBeenCalled();
     expect(secondWrite).toHaveBeenCalledWith(REMOTE_PATH, MINE, undefined, undefined);
@@ -182,13 +169,11 @@ describe('ConflictResolver.resolve — 3-way text path', () => {
     const { controller, request } = connectedAttempt();
     const started = deferred<void>();
     const read = deferred<Buffer>();
-    const tracker = new AncestorTracker();
-    tracker.remember(NORM_PATH, 'base', 1);
     const client = makeClient({ readBinary: () => { started.resolve(); return read.promise; } });
     const merge = vi.fn(() => answering({ decision: 'cancel' }));
     const overwrite = vi.fn(() => answering(false));
-    const resolver = new ConflictResolver(client, new ReadCache(), tracker, merge, overwrite);
-    const result = resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, true, ORIGINAL_ERROR, request);
+    const resolver = new ConflictResolver(client, merge, overwrite);
+    const result = resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, ANCESTOR, ORIGINAL_ERROR, request);
     await started.promise;
     controller.abort(new Error('retired'));
     if (success) read.resolve(Buffer.from('remote'));
@@ -202,10 +187,10 @@ describe('ConflictResolver.resolve — 3-way text path', () => {
     const { controller, request } = connectedAttempt();
     const started = deferred<void>();
     const upload = deferred<void>();
-    const { resolver } = makeText3Way(async () => ({ decision: 'keep-mine' }), {
+    const resolver = makeText3Way(async () => ({ decision: 'keep-mine' }), {
       writeBinary: () => { started.resolve(); return upload.promise; },
     });
-    const result = resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, true, ORIGINAL_ERROR, request);
+    const result = resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, ANCESTOR, ORIGINAL_ERROR, request);
     await started.promise;
     controller.abort(new Error('retired'));
     if (confirmed) {
@@ -222,27 +207,20 @@ describe('ConflictResolver.resolve — 3-way text path', () => {
     decision: () => Promise<TextConflictDecision>,
     clientOverrides?: Partial<RemoteFsClient>,
   ) {
-    const tracker = new AncestorTracker();
-    tracker.remember(NORM_PATH, 'ancestor text', 500);
-    const cache   = new ReadCache();
-    const client  = makeClient(clientOverrides);
-    const resolver = new ConflictResolver(
-      client,
-      cache,
-      tracker,
+    return new ConflictResolver(
+      makeClient(clientOverrides),
       () => ({ prompt: decision, close() {} }),
       null,
     );
-    return { resolver, cache, tracker, client };
   }
 
   it('keep-mine: writes mine to remote and returns mine', async () => {
     const writeSpy = vi.fn(async () => {});
-    const { resolver } = makeText3Way(
+    const resolver = makeText3Way(
       async () => ({ decision: 'keep-mine' }),
       { writeBinary: writeSpy },
     );
-    const result = await resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, true, ORIGINAL_ERROR);
+    const result = await resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, ANCESTOR, ORIGINAL_ERROR);
     expect(result).toEqual({ status: 'written', data: MINE });
     expect(writeSpy).toHaveBeenCalledWith(REMOTE_PATH, MINE, undefined, undefined);
   });
@@ -250,7 +228,7 @@ describe('ConflictResolver.resolve — 3-way text path', () => {
   it('refuses to overwrite a newer edit made while the merge pane was open', async () => {
     let mtime = 2;
     let remote = 'their first edit';
-    const { resolver } = makeText3Way(
+    const resolver = makeText3Way(
       async () => {
         remote = 'their second edit';
         mtime = 3;
@@ -265,29 +243,29 @@ describe('ConflictResolver.resolve — 3-way text path', () => {
         },
       },
     );
-    const result = resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, true, ORIGINAL_ERROR);
+    const result = resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, ANCESTOR, ORIGINAL_ERROR);
     await expect(result).rejects.toThrow('file changed');
     expect(remote).toBe('their second edit');
   });
 
   it('does not submit a hand merge with the daemon’s unchecked mtime zero', async () => {
     const writeBinary = vi.fn(async () => {});
-    const { resolver } = makeText3Way(
+    const resolver = makeText3Way(
       async () => ({ decision: 'merged', content: 'manual edit' }),
       { writeBinary, stat: async () => ({ mtime: 0 } as RemoteStat) },
     );
-    await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, true, ORIGINAL_ERROR))
+    await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, ANCESTOR, ORIGINAL_ERROR))
       .rejects.toBe(ORIGINAL_ERROR);
     expect(writeBinary).not.toHaveBeenCalled();
   });
 
   it('merged: writes merged content and returns the merged buffer', async () => {
     const writeSpy = vi.fn(async () => {});
-    const { resolver } = makeText3Way(
+    const resolver = makeText3Way(
       async () => ({ decision: 'merged', content: 'hand-merged result' }),
       { writeBinary: writeSpy },
     );
-    const result = await resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, true, ORIGINAL_ERROR);
+    const result = await resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, ANCESTOR, ORIGINAL_ERROR);
     expect(result).toEqual({ status: 'written', data: Buffer.from('hand-merged result') });
     expect(writeSpy).toHaveBeenCalledWith(
       REMOTE_PATH,
@@ -297,119 +275,141 @@ describe('ConflictResolver.resolve — 3-way text path', () => {
     );
   });
 
-  it('keep-theirs: updates read cache, updates ancestor, and returns the original error', async () => {
+  it('keep-theirs: returns the remote version alongside the original error', async () => {
     const remoteBuf = Buffer.from('their version');
     const statSpy   = vi.fn(async (): Promise<RemoteStat> => ({ isFile: true, isDirectory: false, isSymbolicLink: false, mtime: 9999, size: 13, mode: 0o644 }));
-    const { resolver, cache, tracker } = makeText3Way(
+    const resolver = makeText3Way(
       async () => ({ decision: 'keep-theirs' }),
       { readBinary: async () => remoteBuf, stat: statSpy },
     );
-    await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, true, ORIGINAL_ERROR))
-      .resolves.toEqual({ status: 'declined', error: ORIGINAL_ERROR });
-    // Cache must reflect the remote version.
-    expect(cache.get(REMOTE_PATH)?.data).toEqual(remoteBuf);
-    expect(cache.get(REMOTE_PATH)?.mtime).toBe(9999);
-    // Ancestor must be updated to the remote content.
-    expect(tracker.get(NORM_PATH)?.content).toBe('their version');
-    expect(tracker.get(NORM_PATH)?.mtime).toBe(9999);
+    await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, ANCESTOR, ORIGINAL_ERROR))
+      .resolves.toEqual({
+        status: 'declined', error: ORIGINAL_ERROR, adopt: { data: remoteBuf, mtime: 9999 },
+      });
   });
 
-  it('keep-theirs: stat failure is best-effort — still updates cache with mtime 0', async () => {
+  it('keep-theirs: returns the displayed bytes with mtime 0 if stat fails', async () => {
     const remoteBuf = Buffer.from('their version');
-    const { resolver, cache, tracker } = makeText3Way(
+    const resolver = makeText3Way(
       async () => ({ decision: 'keep-theirs' }),
       {
         readBinary: async () => remoteBuf,
         stat: async () => { throw new Error('stat failed'); },
       },
     );
-    await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, true, ORIGINAL_ERROR))
-      .resolves.toEqual({ status: 'declined', error: ORIGINAL_ERROR });
-    expect(cache.get(REMOTE_PATH)?.mtime).toBe(0);
-    expect(tracker.get(NORM_PATH)).toEqual({ content: 'their version', mtime: 0 });
+    await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, ANCESTOR, ORIGINAL_ERROR))
+      .resolves.toEqual({
+        status: 'declined', error: ORIGINAL_ERROR, adopt: { data: remoteBuf, mtime: 0 },
+      });
+  });
+
+  it.each([
+    [0, 0],
+    [200, 100],
+  ])('Keep theirs pairs the displayed bytes with the right version after stat returns %i', async (mtime, expected) => {
+    const data = Buffer.from('displayed');
+    const resolver = makeText3Way(async () => ({ decision: 'keep-theirs' }), {
+      readBinaryWithMtime: async () => ({ data, mtime: 100 }),
+      stat: async () => ({ mtime } as RemoteStat),
+    });
+    await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, ANCESTOR, ORIGINAL_ERROR))
+      .resolves.toEqual({
+        status: 'declined', error: ORIGINAL_ERROR, adopt: { data, mtime: expected },
+      });
+  });
+
+  it.each([
+    ['stable', 200, 200],
+    ['failed', 200, 200],
+    ['zero', 0, 0],
+    ['changed', 200, 300],
+  ] as const)('recovers a missing pane version only from a stable SFTP pair (%s)', async (scenario, before, after) => {
+    const stat = vi.fn<RemoteFsClient['stat']>()
+      .mockRejectedValueOnce(new Error('missing pane version'))
+      .mockResolvedValueOnce({ mtime: 200 } as RemoteStat)
+      .mockResolvedValueOnce({ mtime: before } as RemoteStat)
+      .mockResolvedValueOnce({ mtime: after } as RemoteStat);
+    const data = Buffer.from('fresh');
+    const readBinary = vi.fn<RemoteFsClient['readBinary']>().mockResolvedValueOnce(Buffer.from('pane'));
+    if (scenario === 'failed') readBinary.mockRejectedValueOnce(new Error('reread failed'));
+    else readBinary.mockResolvedValueOnce(data);
+    const resolver = makeText3Way(async () => ({ decision: 'keep-theirs' }), { stat, readBinary });
+    const result = await resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, ANCESTOR, ORIGINAL_ERROR);
+    const declined = { status: 'declined', error: ORIGINAL_ERROR };
+    expect(result).toEqual(scenario === 'stable' ? { ...declined, adopt: { data, mtime: 200 } } : declined);
+    expect(readBinary).toHaveBeenCalledTimes(2);
   });
 
   it('cancel: returns the original error', async () => {
-    const { resolver } = makeText3Way(async () => ({ decision: 'cancel' }));
-    await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, true, ORIGINAL_ERROR))
+    const resolver = makeText3Way(async () => ({ decision: 'cancel' }));
+    await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, ANCESTOR, ORIGINAL_ERROR))
       .resolves.toEqual({ status: 'declined', error: ORIGINAL_ERROR });
   });
 
   it('textPrompt rejection is treated as cancel — returns the original error', async () => {
-    const { resolver } = makeText3Way(async () => { throw new Error('modal closed'); });
-    await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, true, ORIGINAL_ERROR))
+    const resolver = makeText3Way(async () => { throw new Error('modal closed'); });
+    await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, ANCESTOR, ORIGINAL_ERROR))
       .resolves.toEqual({ status: 'declined', error: ORIGINAL_ERROR });
   });
 
   it('readBinary failure falls back to two-choice modal (no writePrompt → declines)', async () => {
-    const tracker = new AncestorTracker();
-    tracker.remember(NORM_PATH, 'ancestor', 500);
     const resolver = new ConflictResolver(
       makeClient({ readBinary: async () => { throw new Error('SFTP fail'); } }),
-      new ReadCache(),
-      tracker,
       () => answering({ decision: 'keep-mine' }),
       null, // no writePrompt
     );
-    await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, true, ORIGINAL_ERROR))
+    await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, ANCESTOR, ORIGINAL_ERROR))
       .resolves.toEqual({ status: 'declined', error: ORIGINAL_ERROR });
   });
 
   it('readBinary failure falls back to two-choice modal (writePrompt true → returns mine)', async () => {
     const writeSpy = vi.fn(async () => {});
-    const tracker  = new AncestorTracker();
-    tracker.remember(NORM_PATH, 'ancestor', 500);
     const resolver = new ConflictResolver(
       makeClient({ readBinary: async () => { throw new Error('SFTP fail'); }, writeBinary: writeSpy }),
-      new ReadCache(),
-      tracker,
       () => answering({ decision: 'keep-mine' }),
       () => answering(true),
     );
-    const result = await resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, true, ORIGINAL_ERROR);
+    const result = await resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, ANCESTOR, ORIGINAL_ERROR);
     expect(result).toEqual({ status: 'written', data: MINE });
     expect(writeSpy).toHaveBeenCalledWith(REMOTE_PATH, MINE, undefined, undefined);
   });
 
   it('ancestor === null falls through to two-choice modal', async () => {
-    // tracker has no entry for NORM_PATH → ancestor is null.
     const resolver = new ConflictResolver(
       makeClient(),
-      new ReadCache(),
-      new AncestorTracker(),    // empty — no ancestor
       () => answering({ decision: 'keep-mine' }),
       () => answering(false),        // user cancels
     );
-    await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, true, ORIGINAL_ERROR))
+    await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, null, ORIGINAL_ERROR))
       .resolves.toEqual({ status: 'declined', error: ORIGINAL_ERROR });
   });
 });
 
 // ─── two-choice fallback ─────────────────────────────────────────────────────
 
-describe('ConflictResolver.resolve — two-choice fallback (binary / no ancestor callback)', () => {
+describe('ConflictResolver.resolve — two-choice fallback (binary / no ancestor)', () => {
   it('no writePrompt → returns the original error', async () => {
     const resolver = new ConflictResolver(
-      makeClient(), new ReadCache(), null, null, null,
+      makeClient(), null, null,
     );
-    await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, false, ORIGINAL_ERROR))
+    await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, null, ORIGINAL_ERROR))
       .resolves.toEqual({ status: 'declined', error: ORIGINAL_ERROR });
   });
 
   it('writePrompt returns false → returns the original error', async () => {
     const resolver = new ConflictResolver(
-      makeClient(), new ReadCache(), null, null, () => answering(false),
+      makeClient(), null, () => answering(false),
     );
-    await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, false, ORIGINAL_ERROR))
+    await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, null, ORIGINAL_ERROR))
       .resolves.toEqual({ status: 'declined', error: ORIGINAL_ERROR });
   });
 
   it('writePrompt rejects → treated as false → returns the original error', async () => {
     const resolver = new ConflictResolver(
-      makeClient(), new ReadCache(), null, null,
+      makeClient(), null,
       () => answering<boolean>(Promise.reject(new Error('modal error'))),
     );
-    await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, false, ORIGINAL_ERROR))
+    await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, null, ORIGINAL_ERROR))
       .resolves.toEqual({ status: 'declined', error: ORIGINAL_ERROR });
   });
 
@@ -417,42 +417,28 @@ describe('ConflictResolver.resolve — two-choice fallback (binary / no ancestor
     const writeSpy = vi.fn(async () => {});
     const resolver = new ConflictResolver(
       makeClient({ writeBinary: writeSpy }),
-      new ReadCache(), null, null, () => answering(true),
+      null, () => answering(true),
     );
-    const result = await resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, false, ORIGINAL_ERROR);
+    const result = await resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, null, ORIGINAL_ERROR);
     expect(result).toEqual({ status: 'written', data: MINE });
     expect(writeSpy).toHaveBeenCalledWith(REMOTE_PATH, MINE, undefined, undefined);
   });
 
-  it('binary content (isText=false) always takes two-choice path even with ancestorTracker wired', async () => {
-    const tracker = new AncestorTracker();
-    tracker.remember(NORM_PATH, 'ancestor', 500);
+  it('skips the text prompt when the caller supplies no ancestor', async () => {
     const textPrompt = vi.fn(() => answering<TextConflictDecision>({ decision: 'keep-mine' }));
     const resolver = new ConflictResolver(
-      makeClient(), new ReadCache(), tracker, textPrompt, () => answering(false),
+      makeClient(), textPrompt, () => answering(false),
     );
-    await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, false, ORIGINAL_ERROR))
+    await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, null, ORIGINAL_ERROR))
       .resolves.toEqual({ status: 'declined', error: ORIGINAL_ERROR });
     expect(textPrompt).not.toHaveBeenCalled();
   });
 
-  it('no ancestorTracker takes two-choice path even when isText=true', async () => {
-    const textPrompt = vi.fn(() => answering<TextConflictDecision>({ decision: 'keep-mine' }));
+  it('uses the two-choice path without a text prompt even when an ancestor exists', async () => {
     const resolver = new ConflictResolver(
-      makeClient(), new ReadCache(), null, textPrompt, () => answering(false),
+      makeClient(), null, () => answering(false),
     );
-    await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, true, ORIGINAL_ERROR))
-      .resolves.toEqual({ status: 'declined', error: ORIGINAL_ERROR });
-    expect(textPrompt).not.toHaveBeenCalled();
-  });
-
-  it('no textPrompt takes two-choice path even when isText=true and ancestor exists', async () => {
-    const tracker = new AncestorTracker();
-    tracker.remember(NORM_PATH, 'ancestor', 500);
-    const resolver = new ConflictResolver(
-      makeClient(), new ReadCache(), tracker, null, () => answering(false),
-    );
-    await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, true, ORIGINAL_ERROR))
+    await expect(resolver.resolve(NORM_PATH, REMOTE_PATH, MINE, ANCESTOR, ORIGINAL_ERROR))
       .resolves.toEqual({ status: 'declined', error: ORIGINAL_ERROR });
   });
 });

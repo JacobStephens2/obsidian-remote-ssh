@@ -414,8 +414,6 @@ describe('Phase C E2E — sync reflect matrix', () => {
     });
     const bobConflictResolver = new ConflictResolver(
       new RpcRemoteFsClient(reader.conn.rpc),
-      bobReadCache,
-      bobAncestor,
       onTextConflict,
       null, // no two-choice fallback — text path is what we're exercising
     );

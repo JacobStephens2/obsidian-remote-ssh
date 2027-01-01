@@ -825,6 +825,127 @@ function captureConflictModal() {
   return { opened, click, open, get editor() { return editor; } };
 }
 
+async function openNoteConflict(source: 'live' | 'replay', h = harness(), materialize = true) {
+  expect(await h.mgr.patch()).toBe(true);
+  const adapter = h.mgr.dataAdapter!;
+  const target = path.join(h.root, 'note.md');
+  expect(await adapter.read('note.md')).toBe('warm');
+  expect(fs.existsSync(target)).toBe(false);
+  if (materialize) expect(h.surface.readFileSync(target, 'utf8')).toBe('warm');
+  if (source === 'replay') {
+    const run = {};
+    h.mgr.pauseForReconnect(run);
+    await adapter.write('note.md', 'mine');
+    await h.mgr.handoffReconnect(run, h.conn.getAdapterTransport());
+    expect(h.mgr.finishReconnect(run)).toBe(true);
+  }
+  h.remote.stat.mockResolvedValue({ ...fileStat, size: 6, mtime: 2000 });
+  h.remote.readBinary.mockResolvedValue(Buffer.from('remote'));
+  const error = Object.assign(new Error('remote changed'), { code: -32020 });
+  h.remote.writeBinary.mockRejectedValueOnce(error);
+  const prompt = captureConflictModal();
+  const done = source === 'live'
+    ? expect(adapter.write('note.md', 'mine')).rejects.toBe(error)
+    : h.mgr.replayOfflineQueue('after-reconnect');
+  const modal = await Promise.race([prompt.opened.promise, done]);
+  if (!modal) throw new Error('Expected a text conflict');
+  const dir = path.join(h.root, '.custom', 'plugins', 'remote-ssh', 'queue');
+  return { ...h, adapter, target, done, modal, dir, ...prompt };
+}
+
+it.each([
+  ['live', 'sync'], ['live', 'async'], ['replay', 'sync'], ['replay', 'async'],
+] as const)('Keep theirs refreshes %s direct reads (%s first)', async (source, first) => {
+  const h = await openNoteConflict(source);
+  h.click('Keep theirs');
+  await h.done;
+  expect(fs.existsSync(h.target)).toBe(false);
+  const sync = () => h.surface.readFileSync(h.target, 'utf8');
+  const asyncRead = () => h.surface.promises.readFile(h.target, 'utf8');
+  const reads = first === 'sync' ? [sync(), await asyncRead()] : [await asyncRead(), sync()];
+  expect(reads).toEqual(['remote', 'remote']);
+  expect(await h.adapter.read('note.md')).toBe('remote');
+  expect(h.remote.readBinary).toHaveBeenCalledTimes(2);
+  expect(h.remote.writeBinary).toHaveBeenCalledOnce();
+  expect(h.vault.trigger).not.toHaveBeenCalled();
+  if (source === 'replay') {
+    expect((await OfflineQueue.open(h.dir)).pending()).toEqual([]);
+    await h.mgr.replayOfflineQueue('after-reconnect');
+    expect(h.open).toHaveBeenCalledOnce();
+    expect(h.remote.writeBinary).toHaveBeenCalledOnce();
+  }
+});
+
+it('leaves a note virtual after an ordinary read and Keep theirs', async () => {
+  const h = await openNoteConflict('live', harness(), false);
+  h.click('Keep theirs');
+  await h.done;
+  expect(fs.existsSync(h.target)).toBe(false);
+  expect(h.surface.readFileSync(h.target, 'utf8')).toBe('remote');
+});
+
+it.each(['Cancel', 'dismiss'] as const)('%s leaves the prior materialized note intact', async action => {
+  const h = await openNoteConflict('live');
+  if (action === 'dismiss') h.modal.close();
+  else h.click(action);
+  await h.done;
+  expect(fs.readFileSync(h.target, 'utf8')).toBe('warm');
+  expect(h.surface.readFileSync(h.target, 'utf8')).toBe('warm');
+});
+
+it('Keep theirs preserves independent disk edits', async () => {
+  const h = await openNoteConflict('live');
+  fs.writeFileSync(h.target, 'independent edit');
+  h.click('Keep theirs');
+  await h.done;
+  expect(h.surface.readFileSync(h.target, 'utf8')).toBe('independent edit');
+  expect(await h.adapter.read('note.md')).toBe('remote');
+});
+
+it.each(['sync', 'async'])('retries a failed eviction on the next %s read', async first => {
+  const disk = harness();
+  let blocked = true;
+  disk.surface.rmSync = (file, options) => {
+    if (blocked && file === path.join(disk.root, 'note.md')) throw new Error('busy');
+    fs.rmSync(file, options);
+  };
+  const h = await openNoteConflict('live', disk);
+  h.click('Keep theirs');
+  await h.done;
+  expect(fs.readFileSync(h.target, 'utf8')).toBe('warm');
+  blocked = false;
+  const bytes = first === 'sync'
+    ? h.surface.readFileSync(h.target, 'utf8')
+    : await h.surface.promises.readFile(h.target, 'utf8');
+  expect(bytes).toBe('remote');
+});
+
+it('leaves the original note available if the paired reread fails', async () => {
+  const disk = harness();
+  disk.remote.stat.mockResolvedValueOnce(fileStat).mockRejectedValueOnce(new Error('missing pane generation'));
+  const h = await openNoteConflict('live', disk);
+  h.remote.readBinary.mockRejectedValueOnce(new Error('reread failed'));
+  h.click('Keep theirs');
+  await h.done;
+  expect(h.remote.readBinary).toHaveBeenCalledTimes(3);
+  expect(fs.readFileSync(h.target, 'utf8')).toBe('warm');
+  h.mgr.pauseForReconnect({});
+  expect(await h.adapter.read('note.md')).toBe('warm');
+});
+
+it.each(['before', 'after'])('recovery %s Keep theirs preserves the prior disk copy', async timing => {
+  const h = await openNoteConflict('replay');
+  if (timing === 'after') h.click('Keep theirs');
+  h.mgr.pauseForReconnect({});
+  await h.done;
+  if (timing === 'before') h.click('Keep theirs');
+  const pending = (await OfflineQueue.open(h.dir)).pending();
+  expect(pending).toHaveLength(timing === 'before' ? 1 : 0);
+  expect(fs.readFileSync(h.target, 'utf8')).toBe('warm');
+  expect(await h.adapter.read('note.md')).toBe('mine');
+  expect(h.remote.writeBinary).toHaveBeenCalledOnce();
+});
+
 it('blocks a live overwrite from a prompt opened on the previous transport', async () => {
   const h = harness({}, false);
   expect(await h.mgr.patch()).toBe(true);

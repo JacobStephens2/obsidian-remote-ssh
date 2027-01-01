@@ -4,6 +4,7 @@ import { ReadCache } from '../src/cache/ReadCache';
 import { DirCache } from '../src/cache/DirCache';
 import { PathMapper } from '../src/path/PathMapper';
 import { AncestorTracker } from '../src/conflict/AncestorTracker';
+import { LocalOpRegistry } from '../src/adapter/LocalOpRegistry';
 import { answering } from './helpers/conflictPrompt';
 import { ConflictResolver, type TextConflictPrompt, type TextConflictDecision } from '../src/conflict/ConflictResolver';
 import { OfflineQueue } from '../src/offline/OfflineQueue';
@@ -864,7 +865,7 @@ describe('SftpDataAdapter (read-side)', () => {
       const onConflict = () => answering(true);
       const adapter = new SftpDataAdapter(
         fake.client, '/v', readCache, dirCache, 'v',
-        null, null, new ConflictResolver(fake.client, readCache, null, null, onConflict),
+        null, null, new ConflictResolver(fake.client, null, onConflict),
       );
       await adapter.read('note.md'); // primes mtime
       await adapter.write('note.md', 'force');
@@ -879,7 +880,7 @@ describe('SftpDataAdapter (read-side)', () => {
       const onConflict = () => answering(false);
       const adapter = new SftpDataAdapter(
         fake.client, '/v', readCache, dirCache, 'v',
-        null, null, new ConflictResolver(fake.client, readCache, null, null, onConflict),
+        null, null, new ConflictResolver(fake.client, null, onConflict),
       );
       await adapter.read('note.md');
       await expect(adapter.write('note.md', 'no')).rejects.toMatchObject({ code: -32020 });
@@ -903,7 +904,7 @@ describe('SftpDataAdapter (read-side)', () => {
       const onConflict = vi.fn(() => answering(true));
       const adapter = new SftpDataAdapter(
         fake.client, '/v', readCache, dirCache, 'v',
-        null, null, new ConflictResolver(fake.client, readCache, null, null, onConflict),
+        null, null, new ConflictResolver(fake.client, null, onConflict),
       );
       await adapter.read('note.md');
       await expect(adapter.write('note.md', 'no')).rejects.toThrow(/disk full/);
@@ -962,10 +963,7 @@ describe('SftpDataAdapter (read-side)', () => {
       fake.spies.writeBinary.mockImplementation(
         async (p: string, data: Buffer, expectedMtime?: number) => {
           writeCalls.push({ path: p, expected: expectedMtime, data: data.toString('utf8') });
-          // Only the FIRST attempt (with expectedMtime) gets the
-          // precondition error — retries land cleanly so the test can
-          // observe what we ended up writing.
-          if (expectedMtime !== undefined && writeCalls.length === 1) {
+          if (expectedMtime !== undefined && expectedMtime !== 0 && expectedMtime !== fake.files[p].mtime) {
             const err = new Error('precondition failed') as Error & { code: number };
             err.code = -32020;
             throw err;
@@ -999,7 +997,7 @@ describe('SftpDataAdapter (read-side)', () => {
       // Reset the file to the ANCESTOR state for the priming read,
       // then swap it to THEIRS afterwards so the precondition fires.
       fake.files['/v/note.md'] = { data: Buffer.from(opts.ancestorContent), mtime: 100 };
-      const resolver = new ConflictResolver(fake.client, readCache, tracker, onText, onLegacy);
+      const resolver = new ConflictResolver(fake.client, onText, onLegacy);
       const adapter = new SftpDataAdapter(
         fake.client, '/v', readCache, dirCache, 'v',
         null, null, resolver, tracker,
@@ -1067,7 +1065,7 @@ describe('SftpDataAdapter (read-side)', () => {
         .mockReturnValueOnce(answering({ decision: 'merged', content: 'edited first merge' }))
         .mockReturnValueOnce(answering({ decision: 'merged', content: 'edited second merge' }));
       const tracker = new AncestorTracker();
-      const resolver = new ConflictResolver(fake.client, readCache, tracker, onText, null);
+      const resolver = new ConflictResolver(fake.client, onText, null);
       const adapter = new SftpDataAdapter(fake.client, '/v', readCache, dirCache, 'v', null, null, resolver, tracker);
 
       await adapter.read('note.md');
@@ -1124,6 +1122,25 @@ describe('SftpDataAdapter (read-side)', () => {
       expect(tracker.get('note.md')).toEqual({ content: 'later', mtime: 300 });
     });
 
+    it.each([
+      ['keep-theirs', 200, 'first'],
+      ['cancel', 100, 'original'],
+    ] as const)('uses the matching precondition and ancestor after %s without a read', async (decision, mtime, ancestor) => {
+      const { adapter, writeCalls, onText, fake } = await primeAndConflict({
+        ancestorContent: 'original',
+        mineContent: 'mine',
+        theirsContent: 'first',
+        decision: { decision },
+      });
+      await expect(adapter.write('note.md', 'mine')).rejects.toMatchObject({ code: -32020 });
+      fake.files['/v/note.md'] = { data: Buffer.from('later'), mtime: 300 };
+      await expect(adapter.write('note.md', 'second')).rejects.toMatchObject({ code: -32020 });
+      expect(writeCalls.map(call => call.expected)).toEqual([100, mtime]);
+      expect(onText).toHaveBeenNthCalledWith(2, 'note.md', {
+        ancestor, mine: 'second', theirs: 'later',
+      });
+    });
+
     it('keep-theirs rethrows + leaves the remote alone, refreshes cache to theirs', async () => {
       const { adapter, writeCalls, fake } = await primeAndConflict({
         ancestorContent: 'v0',
@@ -1159,7 +1176,7 @@ describe('SftpDataAdapter (read-side)', () => {
       const onLegacy = () => answering(true);
       const onText = vi.fn();
       const { fake, writeCalls } = makeConflictingClient();
-      const resolver = new ConflictResolver(fake.client, readCache, tracker, onText, onLegacy);
+      const resolver = new ConflictResolver(fake.client, onText, onLegacy);
       const adapter = new SftpDataAdapter(
         fake.client, '/v', readCache, dirCache, 'v',
         null, null, resolver, tracker,
@@ -1181,7 +1198,7 @@ describe('SftpDataAdapter (read-side)', () => {
       // Prime the ancestor so a TEXT write would route through 3-way;
       // assert that the BINARY write does NOT.
       fake.files['/v/note.md'] = { data: Buffer.from('initial'), mtime: 100 };
-      const resolver = new ConflictResolver(fake.client, readCache, tracker, onText, onLegacy);
+      const resolver = new ConflictResolver(fake.client, onText, onLegacy);
       const adapter = new SftpDataAdapter(
         fake.client, '/v', readCache, dirCache, 'v',
         null, null, resolver, tracker,
@@ -1367,9 +1384,11 @@ describe('SftpDataAdapter (offline queue while reconnecting)', () => {
     const fake = makeFakeClient({ files: { '/v/note.md': { data: Buffer.from('original'), mtime: 100 } } });
     const tracker = new AncestorTracker();
     const onText: TextConflictPrompt = () => answering({ decision });
-    const resolver = new ConflictResolver(fake.client, readCache, tracker, onText, null);
+    const resolver = new ConflictResolver(fake.client, onText, null);
     const adapter = new SftpDataAdapter(fake.client, '/v', readCache, dirCache, 'v', null, null, resolver, tracker, queue);
     const reflectWrite = vi.fn();
+    const registry = new LocalOpRegistry();
+    adapter.setLocalOpRegistry(registry);
     adapter.setWriterReflector({ reflectWrite, reflectMkdir: vi.fn(), reflectRename: vi.fn(), reflectRemove: vi.fn() });
     await adapter.read('note.md');
     adapter.setReconnecting(true);
@@ -1387,6 +1406,7 @@ describe('SftpDataAdapter (offline queue while reconnecting)', () => {
     expect(fake.files['/v/note.md'].data.toString()).toBe('remote edit');
     expect(fake.spies.writeBinary).toHaveBeenCalledTimes(1);
     expect(reflectWrite).not.toHaveBeenCalled();
+    expect(registry.isSelfOriginated('note.md')).toBe(false);
     if (decision === 'keep-theirs') {
       fake.spies.readBinary.mockClear();
       expect(await adapter.read('note.md')).toBe('remote edit');
@@ -1396,7 +1416,7 @@ describe('SftpDataAdapter (offline queue while reconnecting)', () => {
 
   it.each(['append', 'appendBinary'] as const)('declining a legacy %s completes it without uploading the tail', async kind => {
     const fake = makeFakeClient({ files: { '/v/log': { data: Buffer.from('prefix'), mtime: 1 } } });
-    const resolver = new ConflictResolver(fake.client, readCache, null, null, () => answering(false));
+    const resolver = new ConflictResolver(fake.client, null, () => answering(false));
     const adapter = new SftpDataAdapter(fake.client, '/v', readCache, dirCache, 'v', null, null, resolver);
     fake.spies.writeBinary.mockRejectedValueOnce(Object.assign(new Error('changed'), { code: ErrorCode.PreconditionFailed }));
     const result = await adapter.replayQueuedOp({ kind, path: 'log', contentBase64: 'IQ==' });
@@ -1473,10 +1493,38 @@ describe('SftpDataAdapter (offline queue while reconnecting)', () => {
     expect(queue.pending()).toEqual([]);
   });
 
+  it('settles replay without publishing when the request retires after resolution', async () => {
+    const fake = makeFakeClient({ files: { '/v/note.md': { data: Buffer.from('original'), mtime: 100 } } });
+    const tracker = new AncestorTracker();
+    const controller = new AbortController();
+    class RetiringResolver extends ConflictResolver {
+      override async resolve(...args: Parameters<ConflictResolver['resolve']>) {
+        const outcome = await super.resolve(...args);
+        expect(outcome).toMatchObject({ adopt: { data: Buffer.from('remote edit'), mtime: 200 } });
+        controller.abort();
+        return outcome;
+      }
+    }
+    const resolver = new RetiringResolver(fake.client, () => answering({ decision: 'keep-theirs' }), null);
+    const adapter = new SftpDataAdapter(fake.client, '/v', readCache, dirCache, 'v', null, null, resolver, tracker);
+    await adapter.read('note.md');
+    fake.files['/v/note.md'] = { data: Buffer.from('remote edit'), mtime: 200 };
+    fake.spies.writeBinary.mockRejectedValueOnce(
+      Object.assign(new Error('precondition failed'), { code: ErrorCode.PreconditionFailed }),
+    );
+    const result = await adapter.replayQueuedOp({
+      kind: 'write', path: 'note.md', contentBase64: 'bWluZQ==', expectedMtime: 100,
+    }, controller.signal);
+    expect(result).toEqual({ result: 'conflict' });
+    adapter.setReconnecting(true);
+    expect(await adapter.read('note.md')).toBe('original');
+    expect(fake.spies.writeBinary).toHaveBeenCalledOnce();
+  });
+
   it('keeps a confirmed keep-theirs decision when its follow-up stat outlives the transport', async () => {
     const fake = makeFakeClient({ files: { '/v/note.md': { data: Buffer.from('original'), mtime: 100 } } });
     const tracker = new AncestorTracker();
-    const resolver = new ConflictResolver(fake.client, readCache, tracker,
+    const resolver = new ConflictResolver(fake.client,
       () => answering({ decision: 'keep-theirs' }), null);
     const adapter = new SftpDataAdapter(fake.client, '/v', readCache, dirCache, 'v', null, null, resolver, tracker);
     await adapter.read('note.md');
@@ -1874,7 +1922,7 @@ describe('SftpDataAdapter — config write-through to the local shadow disk (#34
     await fs.writeFile(local, '{"local":true}');
     const fake = makeFakeClient({ files: { [remote]: { data: Buffer.from('{}'), mtime: 1 } } });
     const tracker = new AncestorTracker();
-    const resolver = new ConflictResolver(fake.client, readCache, tracker, () => answering({ decision }), null);
+    const resolver = new ConflictResolver(fake.client, () => answering({ decision }), null);
     const adapter = new SftpDataAdapter(
       fake.client, '/srv/vault', readCache, dirCache, 'v',
       new PathMapper('host-a', 'custom-config'), null, resolver, tracker, null, shadow,
@@ -1896,7 +1944,7 @@ describe('SftpDataAdapter — config write-through to the local shadow disk (#34
     const adapter = new SftpDataAdapter(
       fake.client, '/srv/vault', readCache, dirCache, 'v',
       new PathMapper('host-a', 'custom-config'), null,
-      new ConflictResolver(fake.client, readCache, tracker, () => ({ prompt: onText, close() {} }), null), tracker,
+      new ConflictResolver(fake.client, () => ({ prompt: onText, close() {} }), null), tracker,
     );
     const { signal } = new AbortController();
     await adapter.readDeviceSetting(setting, signal);
@@ -2152,7 +2200,7 @@ it('dispatches current settings after rebind while an obsolete conflict prompt i
   const adapter = new SftpDataAdapter(
     old.client, '/vault', cache, new DirCache({ ttlMs: 10_000 }), 'v',
     new PathMapper('host-a', configDir), null,
-    new ConflictResolver(old.client, cache, ancestors, prompt, null), ancestors,
+    new ConflictResolver(old.client, prompt, null), ancestors,
   );
   let change!: (file: string) => void;
   const sync = new DeviceSettingsSync({

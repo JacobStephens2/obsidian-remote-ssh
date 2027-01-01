@@ -12,8 +12,6 @@ import type { RemoteStat } from '../src/types';
 // generation. writeBuffer forwards that cached mtime as expectedMtime, and
 // the daemon treats 0 as an unconditional overwrite (atomicWriteFile).
 
-const REMOTE = '/v/note.md';
-
 function statOf(mtime: number, size: number): RemoteStat {
   return {
     isFile: true,
@@ -45,7 +43,7 @@ describe('Keep theirs must not drop the next save\'s precondition', () => {
   it('does not overwrite a newer edit after a generation-less conflict snapshot', async () => {
     let file = { data: Buffer.from('base'), mtime: 1000 };
     let snapshotReads = 0;
-    const accepted: string[] = [];
+    const preconditions: (number | undefined)[] = [];
     const client = {
       isAlive: () => true,
       onClose: () => () => {},
@@ -61,10 +59,10 @@ describe('Keep theirs must not drop the next save\'s precondition', () => {
         return { data: Buffer.from(file.data), mtime: file.mtime };
       },
       writeBinary: async (_path: string, data: Buffer, expectedMtime?: number) => {
+        preconditions.push(expectedMtime);
         if (expectedMtime !== undefined && expectedMtime !== 0 && expectedMtime !== file.mtime) {
           throw precondition();
         }
-        accepted.push(data.toString('utf8'));
         file = { data: Buffer.from(data), mtime: file.mtime + 1000 };
       },
       mkdirp: async () => {},
@@ -77,7 +75,7 @@ describe('Keep theirs must not drop the next save\'s precondition', () => {
     const readCache = new ReadCache();
     const tracker = new AncestorTracker();
     const resolver = new ConflictResolver(
-      client, readCache, tracker, keepTheirsPrompt(() => {}), null,
+      client, keepTheirsPrompt(() => {}), null,
     );
     const adapter = new SftpDataAdapter(
       client, '/v', readCache, new DirCache(), 'v', null, null, resolver, tracker,
@@ -87,21 +85,16 @@ describe('Keep theirs must not drop the next save\'s precondition', () => {
     file = { data: Buffer.from('remote-v1'), mtime: 2000 };
     await expect(adapter.write('note.md', 'mine')).rejects.toMatchObject({ code: ErrorCode.PreconditionFailed });
 
-    const cachedMtime = readCache.peek(REMOTE)?.mtime;
     file = { data: Buffer.from('remote-v2'), mtime: 4000 };
-    await adapter.write('note.md', 'mine-again').catch(() => {});
-
-    expect({ cachedMtime, accepted, remote: file.data.toString('utf8') }).toEqual({
-      cachedMtime: 2000,
-      accepted: [],
-      remote: 'remote-v2',
-    });
+    await expect(adapter.write('note.md', 'mine-again')).rejects.toMatchObject({ code: ErrorCode.PreconditionFailed });
+    expect(preconditions).toEqual([1000, 2000]);
+    expect(file.data.toString('utf8')).toBe('remote-v2');
   });
 
   it('does not overwrite a newer edit when the conflict reread stat fails open', async () => {
     let file = { data: Buffer.from('base'), mtime: 1000 };
     let failStat = false;
-    const accepted: string[] = [];
+    const preconditions: (number | undefined)[] = [];
     const client = {
       isAlive: () => true,
       onClose: () => () => {},
@@ -113,10 +106,10 @@ describe('Keep theirs must not drop the next save\'s precondition', () => {
       list: async () => [],
       readBinary: async () => Buffer.from(file.data),
       writeBinary: async (_path: string, data: Buffer, expectedMtime?: number) => {
+        preconditions.push(expectedMtime);
         if (expectedMtime !== undefined && expectedMtime !== 0 && expectedMtime !== file.mtime) {
           throw precondition();
         }
-        accepted.push(data.toString('utf8'));
         file = { data: Buffer.from(data), mtime: file.mtime + 1000 };
       },
       mkdirp: async () => {},
@@ -129,7 +122,7 @@ describe('Keep theirs must not drop the next save\'s precondition', () => {
     const readCache = new ReadCache();
     const tracker = new AncestorTracker();
     const resolver = new ConflictResolver(
-      client, readCache, tracker, keepTheirsPrompt(() => { failStat = false; }), null,
+      client, keepTheirsPrompt(() => { failStat = false; }), null,
     );
     const adapter = new SftpDataAdapter(
       client, '/v', readCache, new DirCache(), 'v', null, null, resolver, tracker,
@@ -140,14 +133,9 @@ describe('Keep theirs must not drop the next save\'s precondition', () => {
     failStat = true;
     await expect(adapter.write('note.md', 'mine')).rejects.toMatchObject({ code: ErrorCode.PreconditionFailed });
 
-    const cachedMtime = readCache.peek(REMOTE)?.mtime;
     file = { data: Buffer.from('remote-v2'), mtime: 4000 };
-    await adapter.write('note.md', 'mine-again').catch(() => {});
-
-    expect({ cachedMtime, accepted, remote: file.data.toString('utf8') }).toEqual({
-      cachedMtime: 2000,
-      accepted: [],
-      remote: 'remote-v2',
-    });
+    await expect(adapter.write('note.md', 'mine-again')).rejects.toMatchObject({ code: ErrorCode.PreconditionFailed });
+    expect(preconditions).toEqual([1000, 2000]);
+    expect(file.data.toString('utf8')).toBe('remote-v2');
   });
 });
