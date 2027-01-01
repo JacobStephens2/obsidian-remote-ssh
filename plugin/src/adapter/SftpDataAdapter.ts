@@ -988,10 +988,11 @@ export class SftpDataAdapter {
     return data;
   }
 
-  private cacheRemoteBytes(path: string, remote: string, data: Buffer, mtime: number): void {
+  private cacheRemoteBytes(path: string, remote: string, data: Buffer, mtime: number, rememberText = false): void {
     this.readCache.put(remote, data, mtime);
     // The next direct fs request can materialise the new generation.
     this.materializedCache?.evict(path);
+    if (rememberText) this.ancestorTracker?.remember(path, data.toString('utf8'), mtime);
   }
 
   /**
@@ -1110,10 +1111,17 @@ export class SftpDataAdapter {
         if (expectedMtime === undefined || !isPreconditionFailed(e)) throw e;
         checkConnected();
         if (!this.conflictResolver) return { status: 'declined', error: e };
+        const ancestor = isText ? this.ancestorTracker?.get(normalizedPath) ?? null : null;
         const outcome = await this.conflictResolver.resolve(
-          normalizedPath, remote, data, isText, e, connection,
+          normalizedPath, remote, data, ancestor, e, connection,
         );
-        if (outcome.status === 'declined') return outcome;
+        if (outcome.status === 'declined') {
+          // The transport can retire between resolution and this continuation.
+          if (outcome.adopt && connection.isCurrent()) {
+            this.cacheRemoteBytes(normalizedPath, remote, outcome.adopt.data, outcome.adopt.mtime, isText);
+          }
+          return outcome;
+        }
         writtenData = outcome.data;
       }
     } finally {
@@ -1136,9 +1144,8 @@ export class SftpDataAdapter {
     }
     if (!connection.isCurrent()) return result;
     if (mirrorConfig && request) this.writeThroughConfig(normalizedPath, writtenData);
-    this.cacheRemoteBytes(normalizedPath, remote, writtenData, mtime);
+    this.cacheRemoteBytes(normalizedPath, remote, writtenData, mtime, isText);
     this.dirCache.invalidate(parent);
-    if (isText) this.ancestorTracker?.remember(normalizedPath, writtenData.toString('utf8'), mtime);
     this.applied([normalizedPath], r => r.reflectWrite(normalizedPath));
     return result;
   }

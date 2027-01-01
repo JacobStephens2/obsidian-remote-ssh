@@ -12,8 +12,6 @@ import type { RemoteStat } from '../src/types';
 // generation. writeBuffer forwards that cached mtime as expectedMtime, and
 // the daemon treats 0 as an unconditional overwrite (atomicWriteFile).
 
-const REMOTE = '/v/note.md';
-
 function statOf(mtime: number, size: number): RemoteStat {
   return {
     isFile: true,
@@ -42,81 +40,28 @@ function keepTheirsPrompt(onAnswer: () => void) {
 }
 
 describe('Keep theirs must not drop the next save\'s precondition', () => {
-  it('does not overwrite a newer edit after a generation-less conflict snapshot', async () => {
+  it.each(['RPC', 'SFTP'])('keeps the precondition after a missing %s snapshot version', async transport => {
     let file = { data: Buffer.from('base'), mtime: 1000 };
-    let snapshotReads = 0;
-    const accepted: string[] = [];
-    const client = {
-      isAlive: () => true,
-      onClose: () => () => {},
-      stat: async () => statOf(file.mtime, file.data.length),
-      exists: async () => true,
-      list: async () => [],
-      readBinary: async () => Buffer.from(file.data),
-      // First conflict snapshot reports no usable generation. A later read
-      // (the file now has a normal mtime) must not be cached as 0.
-      readBinaryWithMtime: async () => {
-        snapshotReads += 1;
-        if (snapshotReads === 1) return { data: Buffer.from(file.data), mtime: 0 };
-        return { data: Buffer.from(file.data), mtime: file.mtime };
-      },
-      writeBinary: async (_path: string, data: Buffer, expectedMtime?: number) => {
-        if (expectedMtime !== undefined && expectedMtime !== 0 && expectedMtime !== file.mtime) {
-          throw precondition();
-        }
-        accepted.push(data.toString('utf8'));
-        file = { data: Buffer.from(data), mtime: file.mtime + 1000 };
-      },
-      mkdirp: async () => {},
-      remove: async () => {},
-      rmdir: async () => {},
-      rename: async () => {},
-      copy: async () => {},
-    } as RemoteFsClient;
-
-    const readCache = new ReadCache();
-    const tracker = new AncestorTracker();
-    const resolver = new ConflictResolver(
-      client, readCache, tracker, keepTheirsPrompt(() => {}), null,
-    );
-    const adapter = new SftpDataAdapter(
-      client, '/v', readCache, new DirCache(), 'v', null, null, resolver, tracker,
-    );
-
-    await adapter.read('note.md');
-    file = { data: Buffer.from('remote-v1'), mtime: 2000 };
-    await expect(adapter.write('note.md', 'mine')).rejects.toMatchObject({ code: ErrorCode.PreconditionFailed });
-
-    const cachedMtime = readCache.peek(REMOTE)?.mtime;
-    file = { data: Buffer.from('remote-v2'), mtime: 4000 };
-    await adapter.write('note.md', 'mine-again').catch(() => {});
-
-    expect({ cachedMtime, accepted, remote: file.data.toString('utf8') }).toEqual({
-      cachedMtime: 2000,
-      accepted: [],
-      remote: 'remote-v2',
-    });
-  });
-
-  it('does not overwrite a newer edit when the conflict reread stat fails open', async () => {
-    let file = { data: Buffer.from('base'), mtime: 1000 };
-    let failStat = false;
-    const accepted: string[] = [];
+    let missingVersion = false;
+    const preconditions: (number | undefined)[] = [];
     const client = {
       isAlive: () => true,
       onClose: () => () => {},
       stat: async () => {
-        if (failStat) throw new Error('transient stat');
+        if (missingVersion) throw new Error('transient stat');
         return statOf(file.mtime, file.data.length);
       },
       exists: async () => true,
       list: async () => [],
       readBinary: async () => Buffer.from(file.data),
+      readBinaryWithMtime: transport === 'RPC' ? async () => ({
+        data: Buffer.from(file.data), mtime: missingVersion ? 0 : file.mtime,
+      }) : undefined,
       writeBinary: async (_path: string, data: Buffer, expectedMtime?: number) => {
+        preconditions.push(expectedMtime);
         if (expectedMtime !== undefined && expectedMtime !== 0 && expectedMtime !== file.mtime) {
           throw precondition();
         }
-        accepted.push(data.toString('utf8'));
         file = { data: Buffer.from(data), mtime: file.mtime + 1000 };
       },
       mkdirp: async () => {},
@@ -126,28 +71,21 @@ describe('Keep theirs must not drop the next save\'s precondition', () => {
       copy: async () => {},
     } as RemoteFsClient;
 
-    const readCache = new ReadCache();
-    const tracker = new AncestorTracker();
-    const resolver = new ConflictResolver(
-      client, readCache, tracker, keepTheirsPrompt(() => { failStat = false; }), null,
-    );
+    const resolver = new ConflictResolver(client, keepTheirsPrompt(() => { missingVersion = false; }), null);
     const adapter = new SftpDataAdapter(
-      client, '/v', readCache, new DirCache(), 'v', null, null, resolver, tracker,
+      client, '/v', new ReadCache(), new DirCache(), 'v', null, null, resolver, new AncestorTracker(),
     );
 
     await adapter.read('note.md');
     file = { data: Buffer.from('remote-v1'), mtime: 2000 };
-    failStat = true;
+    // RPC returns zero in the pane. With SFTP the pane stat fails.
+    // Both recover a usable version after the choice.
+    missingVersion = true;
     await expect(adapter.write('note.md', 'mine')).rejects.toMatchObject({ code: ErrorCode.PreconditionFailed });
 
-    const cachedMtime = readCache.peek(REMOTE)?.mtime;
     file = { data: Buffer.from('remote-v2'), mtime: 4000 };
-    await adapter.write('note.md', 'mine-again').catch(() => {});
-
-    expect({ cachedMtime, accepted, remote: file.data.toString('utf8') }).toEqual({
-      cachedMtime: 2000,
-      accepted: [],
-      remote: 'remote-v2',
-    });
+    await expect(adapter.write('note.md', 'mine-again')).rejects.toMatchObject({ code: ErrorCode.PreconditionFailed });
+    expect(preconditions).toEqual([1000, 2000]);
+    expect(file.data.toString('utf8')).toBe('remote-v2');
   });
 });

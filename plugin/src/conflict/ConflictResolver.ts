@@ -1,6 +1,5 @@
-import type { AncestorTracker } from './AncestorTracker';
+import type { AncestorEntry } from './AncestorTracker';
 import type { RemoteFsClient } from '../adapter/RemoteFsClient';
-import type { ReadCache } from '../cache/ReadCache';
 import { logger } from '../util/logger';
 import { asError, errorMessage } from '../util/errorMessage';
 
@@ -24,9 +23,14 @@ export interface ConflictPrompt<T> {
 export type WriteConflictPrompt = (vaultPath: string) => ConflictPrompt<boolean>;
 export type TextConflictPrompt = (vaultPath: string, panes: ThreeWayPanes) => ConflictPrompt<TextConflictDecision>;
 
+interface RemoteVersion {
+  data: Buffer;
+  mtime: number;
+}
+
 export type WriteResult =
   | { status: 'written'; data: Buffer }
-  | { status: 'declined'; error: unknown };
+  | { status: 'declined'; error: unknown; adopt?: RemoteVersion };
 
 export interface ConnectedWriteRequest {
   signal: AbortSignal;
@@ -73,8 +77,6 @@ async function ask<T>(modal: ConflictPrompt<T>, cancel: T, request?: ConnectedWr
 export class ConflictResolver {
   constructor(
     private client: RemoteFsClient,
-    private readonly readCache: ReadCache,
-    private readonly ancestorTracker: AncestorTracker | null,
     private readonly textPrompt: TextConflictPrompt | null,
     private readonly writePrompt: WriteConflictPrompt | null,
   ) {}
@@ -87,14 +89,13 @@ export class ConflictResolver {
     normalizedPath: string,
     remote: string,
     mine: Buffer,
-    isText: boolean,
+    ancestor: AncestorEntry | null,
     originalError: unknown,
     request?: ConnectedWriteRequest,
   ): Promise<WriteResult> {
     const { client } = this;
     const declined = { status: 'declined' as const, error: originalError };
     request?.checkConnected();
-    const ancestor = isText && this.ancestorTracker?.get(normalizedPath);
     const snapshot = ancestor && this.textPrompt ? await this.reread(client, remote, request) : null;
     request?.checkConnected();
 
@@ -109,36 +110,25 @@ export class ConflictResolver {
       });
       const choice = await ask<TextConflictDecision>(modal, { decision: 'cancel' }, request);
       if (choice.decision === 'keep-theirs') {
-        // The choice completes the edit. Check the version before caching.
+        // Recovery after the choice still completes replay, even if we
+        // cannot supply a version for the adapter to adopt.
         if (request && !request.isCurrent()) return declined;
-        let mtime = 0;
-        let bytes = theirs;
+        let current = 0;
         try {
-          const current = await client.stat(remote);
-          if (current.mtime !== 0 && snapshot.mtime) {
-            // Never stamp the displayed bytes with a newer edit's mtime.
-            // A version mismatch forces the next read to fetch fresh bytes.
-            mtime = snapshot.mtime;
-          } else if (current.mtime !== 0) {
-            // The snapshot lost its generation (a swallowed stat, or mtime 0).
-            // Caching 0 makes the next save unconditional: the daemon skips
-            // the precondition when expectedMtime is zero.
-            let fresh: { data: Buffer; mtime: number } | null = null;
-            try {
-              fresh = await this.readPaired(client, remote);
-            } catch {
-              return declined;
-            }
-            if (request && !request.isCurrent()) return declined;
-            if (!fresh) return declined;
-            bytes = fresh.data;
-            mtime = fresh.mtime;
-          }
+          current = (await client.stat(remote)).mtime;
         } catch { /* best effort */ }
         if (request && !request.isCurrent()) return declined;
-        this.readCache.put(remote, bytes, mtime);
-        this.ancestorTracker?.remember(normalizedPath, bytes.toString('utf8'), mtime);
-        return declined;
+        if (!current) return { ...declined, adopt: { data: theirs, mtime: 0 } };
+        if (!snapshot.mtime) {
+          // A zero precondition would let the next save overwrite a real
+          // generation. Recover both bytes and version or adopt neither.
+          const fresh = await this.readPaired(client, remote).catch(() => null);
+          if (!fresh || (request && !request.isCurrent())) return declined;
+          return { ...declined, adopt: fresh };
+        }
+        // Never stamp the displayed bytes with a newer edit's mtime.
+        // A version mismatch forces the next read to fetch fresh bytes.
+        return { ...declined, adopt: { data: theirs, mtime: snapshot.mtime } };
       }
       if (choice.decision === 'cancel') return declined;
       if (choice.decision === 'merged') {
@@ -162,7 +152,7 @@ export class ConflictResolver {
   /** Bytes and a non-zero mtime from one generation. Null when they cannot be paired. */
   private async readPaired(
     client: RemoteFsClient, remote: string,
-  ): Promise<{ data: Buffer; mtime: number } | null> {
+  ): Promise<RemoteVersion | null> {
     if (client.readBinaryWithMtime) {
       const fresh = await client.readBinaryWithMtime(remote);
       return fresh.mtime ? { data: fresh.data, mtime: fresh.mtime } : null;

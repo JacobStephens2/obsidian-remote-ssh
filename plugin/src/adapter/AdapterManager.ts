@@ -296,8 +296,6 @@ export class AdapterManager {
     const transportLabel = rpcConnection ? 'RPC' : 'SFTP';
     const conflictResolver = new ConflictResolver(
       fsClient,
-      this.readCache,
-      this.ancestorTracker,
       (vaultPath, panes) => new ThreeWayMergeModal(this.app, { path: vaultPath, ...panes }),
       vaultPath => new WriteConflictModal(this.app, vaultPath),
     );
